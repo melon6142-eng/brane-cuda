@@ -1,0 +1,29 @@
+# Build output
+target/
+
+# Python caches
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Compiled/binary artifacts
+*.o
+*.so
+*.a
+*.bin
+*.pt
+*.pth
+*.gguf
+*.safetensors
+
+# Logs / data / env
+*.log
+*.jsonl
+*.tmp
+*.bak
+.env
+.env.*
+
+# Scratch backups (unreferenced by build.rs / Cargo.toml)
+cuda/step_batch.cu.new/
+tools/main.rs

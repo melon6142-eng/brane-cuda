@@ -1,0 +1,10 @@
+[package]
+name = "qwen4-rs"
+version = "0.1.0"
+edition = "2021"
+
+# No external dependencies: pure Rust std + hand-written build.rs.
+[dependencies]
+
+[profile.release]
+opt-level = 3
