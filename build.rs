@@ -3,6 +3,38 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+fn build_hip_hsaco(manifest: &str, out_dir: &str) {
+    let rocm_core = env::var("ROCM_CORE").unwrap_or_else(|_| {
+        "/home/evo/.venvs/inkling-halo/lib/python3.12/site-packages/_rocm_sdk_core".to_string()
+    });
+    let arch = env::var("QWEN4_HIP_ARCH").unwrap_or_else(|_| "gfx1151".to_string());
+    let clang = format!("{rocm_core}/lib/llvm/bin/clang++");
+    let bitcode = format!("{rocm_core}/lib/llvm/amdgcn/bitcode");
+    let src = Path::new(manifest).join("hip").join("qwen4_core_gfx1151.hip");
+    let hsaco = Path::new(out_dir).join("qwen4_core_gfx1151.hsaco");
+
+    let status = Command::new(&clang)
+        .args([
+            "-x", "hip", "--cuda-device-only", "-O3",
+            &format!("--offload-arch={arch}"),
+            "-mno-wavefrontsize64",
+            &format!("--rocm-path={rocm_core}"),
+            &format!("--rocm-device-lib-path={bitcode}"),
+            "-nogpuinc",
+        ])
+        .arg(&src)
+        .arg("-o")
+        .arg(&hsaco)
+        .status()
+        .expect("failed to run AMD clang++ for .hsaco build");
+    assert!(status.success(), "AMD clang++ .hsaco compile failed");
+
+    println!("cargo:rustc-cfg=feature=\"hip\"");
+    println!("cargo:rerun-if-changed=hip/qwen4_core_gfx1151.hip");
+    println!("cargo:rerun-if-env-changed=ROCM_CORE");
+    println!("cargo:rerun-if-env-changed=QWEN4_HIP_ARCH");
+}
+
 fn nvcc(manifest: &str, arch: &str, src: &str, obj: &Path) {
     let status = Command::new("/usr/local/cuda/bin/nvcc")
         .args([
@@ -31,6 +63,15 @@ fn nvcc(manifest: &str, arch: &str, src: &str, obj: &Path) {
 fn main() {
     let manifest = env::var("CARGO_MANIFEST_DIR").unwrap();
     let out_dir = env::var("OUT_DIR").unwrap();
+
+    let use_hip = env::var("QWEN4_BACKEND").map(|v| v == "hip").unwrap_or(false)
+        || !Path::new("/usr/local/cuda/bin/nvcc").exists();
+
+    if use_hip {
+        build_hip_hsaco(&manifest, &out_dir);
+        return;
+    }
+
     let out = Path::new(&out_dir).join("cuda");
     fs::create_dir_all(&out).unwrap();
 
@@ -63,7 +104,6 @@ fn main() {
     }
 
     let lib = out.join("libqwen4_cuda.a");
-    // ar rcs keeps members it is not asked to replace. Drop a previous kernels.o.
     if lib.exists() {
         fs::remove_file(&lib).unwrap();
     }
