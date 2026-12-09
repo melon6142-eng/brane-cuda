@@ -3,7 +3,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-MODEL_DIR="${QWEN4_MODEL_DIR:-/home/tt/models/Qwen4-35B-A3B-NVFP4}"
+export QWEN4_MODEL_DIR="${QWEN4_MODEL_DIR:-$HOME/models/Qwen4-35B-A3B-NVFP4}"
+MODEL_DIR="$QWEN4_MODEL_DIR"
+if [ -z "${BRANE_DFLASH_MANIFEST:-}" ] && [ -f "$HOME/models/dflash2_manifest.tsv" ]; then
+  export BRANE_DFLASH_MANIFEST="$HOME/models/dflash2_manifest.tsv"
+fi
 PORT="${QWEN4_PORT:-8000}"
 MAX_BATCH="${QWEN4_MAX_BATCH:-12}"
 PREFIX_CACHE_GB="${QWEN4_PREFIX_CACHE_GB:-4}"

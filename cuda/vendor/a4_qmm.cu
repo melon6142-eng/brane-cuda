@@ -272,7 +272,17 @@ __global__ void p6_copy_span(const float *src, float *dst) {
 }
 
 static int p6_pack_lm(void) {
-    const char *path = "/home/tt/models/Qwen4-35B-A3B-NVFP4/model-00010-of-00011.safetensors";
+    static char path_buf[1024];
+    const char *path = std::getenv("QWEN4_LM_SAFENTENSORS");
+    if (!path || !*path) {
+        const char *mdir = std::getenv("QWEN4_MODEL_DIR");
+        if (mdir && *mdir) {
+            std::snprintf(path_buf, sizeof(path_buf), "%s/model-00010-of-00011.safetensors", mdir);
+            path = path_buf;
+        } else {
+            path = "/home/tt/models/Qwen4-35B-A3B-NVFP4/model-00010-of-00011.safetensors";
+        }
+    }
     FILE *f = fopen(path, "rb");
     if (!f) return 1;
     const int rows = 248320, cols = 2048, npad = 248320;
