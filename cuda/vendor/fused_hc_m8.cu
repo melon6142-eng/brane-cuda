@@ -488,7 +488,7 @@ hc_down_fp8_w8a8_mma(Qwen4HcParams p, const uint8_t* __restrict__ xq, float* __r
     const int t = lane & 3;
     const int row0 = ((int)blockIdx.x * 2 + warp) * 16;
     const int sk = (int)blockIdx.y;
-    const int k_start = sk * 1024;
+    const int tile = sk * 512;
     const int M = p.M;
     float d[CHUNKS][4];
 #pragma unroll
@@ -496,8 +496,7 @@ hc_down_fp8_w8a8_mma(Qwen4HcParams p, const uint8_t* __restrict__ xq, float* __r
     uint8_t* mine = ws + warp * 16 * TILE;
     const int w_sub = lane >> 4;
     const int w_l16 = lane & 15;
-    for (int kt = 0; kt < 1024; kt += TILE) {
-        int tile = k_start + kt;
+    {
         int x_vecs = (CHUNKS * 8 * TILE) >> 4;
         for (int i = tid; i < x_vecs; i += 64) {
             int off = i << 4;
@@ -536,7 +535,6 @@ hc_down_fp8_w8a8_mma(Qwen4HcParams p, const uint8_t* __restrict__ xq, float* __r
                 }
             }
         }
-        __syncthreads();
     }
     if (row0 >= 272) return;
     int r0 = row0 + group;
@@ -763,7 +761,7 @@ __global__ void hc_combine_norm_quant_kernel(Qwen4HcParams p, uint8_t* __restric
 
 __global__ void hc_down_reduce_quant_w8a8_kernel(
     Qwen4HcParams p, const float* __restrict__ xs, const float* __restrict__ part,
-    uint8_t* __restrict__ lq, float* __restrict__ ls, int rows)
+    uint8_t* __restrict__ lq, float* __restrict__ ls, int rows, int nsk)
 {
     const int m = (int)blockIdx.x;
     if (m >= p.M) return;
@@ -773,8 +771,7 @@ __global__ void hc_down_reduce_quant_w8a8_kernel(
 
     float sx = xs[m];
     float s = 0.f;
-#pragma unroll
-    for (int sk = 0; sk < 8; ++sk) s += part[((size_t)sk * p.M + m) * 272 + row];
+    for (int sk = 0; sk < nsk; ++sk) s += part[((size_t)sk * p.M + m) * 272 + row];
     s *= p.s_down_fp8[row] * sx;
     float x = s * 0.25f;
     float val = x * sigmoidf_hc(x);
@@ -783,8 +780,7 @@ __global__ void hc_down_reduce_quant_w8a8_kernel(
     if (rows > 256 && row < (rows - 256) && p.inj) {
         int ri = 256 + row;
         float si = 0.f;
-#pragma unroll
-        for (int sk = 0; sk < 8; ++sk) si += part[((size_t)sk * p.M + m) * 272 + ri];
+        for (int sk = 0; sk < nsk; ++sk) si += part[((size_t)sk * p.M + m) * 272 + ri];
         p.inj[(size_t)m * 4 + row] = si * p.s_down_fp8[ri] * sx;
     }
 
@@ -994,7 +990,7 @@ static int init_hc_fp8_mma() {
         g_hc_w8a8 = (e && e[0] == '1') ? 1 : 0;
     }
     if (!g_hc_part) {
-        if (cudaMalloc(&g_hc_part, (size_t)8 * 64 * 272 * sizeof(float)) != cudaSuccess) return 2;
+        if (cudaMalloc(&g_hc_part, (size_t)16 * 64 * 272 * sizeof(float)) != cudaSuccess) return 2;
     }
     if (!g_hc_xq) {
         if (cudaMalloc(&g_hc_xq, (size_t)64 * 8192) != cudaSuccess) return 2;
@@ -1008,28 +1004,33 @@ static int init_hc_fp8_mma() {
     return 0;
 }
 
+extern "C" int qwen4_launch_hc_nvfp4(const Qwen4HcParams* params);
+
 extern "C" int qwen4_launch_hc(const Qwen4HcParams* params) {
     if (!params || params->M < 1 || params->M > 64) return 1;
     if (params->w_down_fp8 && params->w_up_fp8) {
+        if (params->M <= 64 && qwen4_launch_hc_nvfp4(params) == 0) return 0;
         if (init_hc_fp8_mma() != 0) return 2;
         int rows = params->use_combine ? 260 : 256;
         int chunks = (params->M + 7) / 8;
         if (g_hc_w8a8) {
             constexpr int TILE = 512;
             hc_combine_norm_quant_kernel<<<params->M, 256, 0, cudaStreamPerThread>>>(*params, g_hc_xq, g_hc_xs);
+            int nsk = 8;
             if (params->M > 32) {
                 int sh = 64 * TILE + 2 * 16 * TILE;
                 hc_down_fp8_w8a8_m64<<<dim3(9, 8), dim3(32, 2, 2), sh, cudaStreamPerThread>>>(*params, g_hc_xq, g_hc_part);
             } else {
+                nsk = 16;
                 int sh = chunks * 8 * TILE + 2 * 16 * TILE;
                 switch (chunks) {
-                    case 1: hc_down_fp8_w8a8_mma<1><<<dim3(9, 8), dim3(32, 2), sh, cudaStreamPerThread>>>(*params, g_hc_xq, g_hc_part); break;
-                    case 2: hc_down_fp8_w8a8_mma<2><<<dim3(9, 8), dim3(32, 2), sh, cudaStreamPerThread>>>(*params, g_hc_xq, g_hc_part); break;
-                    case 3: hc_down_fp8_w8a8_mma<3><<<dim3(9, 8), dim3(32, 2), sh, cudaStreamPerThread>>>(*params, g_hc_xq, g_hc_part); break;
-                    default: hc_down_fp8_w8a8_mma<4><<<dim3(9, 8), dim3(32, 2), sh, cudaStreamPerThread>>>(*params, g_hc_xq, g_hc_part); break;
+                    case 1: hc_down_fp8_w8a8_mma<1><<<dim3(9, 16), dim3(32, 2), sh, cudaStreamPerThread>>>(*params, g_hc_xq, g_hc_part); break;
+                    case 2: hc_down_fp8_w8a8_mma<2><<<dim3(9, 16), dim3(32, 2), sh, cudaStreamPerThread>>>(*params, g_hc_xq, g_hc_part); break;
+                    case 3: hc_down_fp8_w8a8_mma<3><<<dim3(9, 16), dim3(32, 2), sh, cudaStreamPerThread>>>(*params, g_hc_xq, g_hc_part); break;
+                    default: hc_down_fp8_w8a8_mma<4><<<dim3(9, 16), dim3(32, 2), sh, cudaStreamPerThread>>>(*params, g_hc_xq, g_hc_part); break;
                 }
             }
-            hc_down_reduce_quant_w8a8_kernel<<<params->M, 256, 0, cudaStreamPerThread>>>(*params, g_hc_xs, g_hc_part, g_hc_lq, g_hc_ls, rows);
+            hc_down_reduce_quant_w8a8_kernel<<<params->M, 256, 0, cudaStreamPerThread>>>(*params, g_hc_xs, g_hc_part, g_hc_lq, g_hc_ls, rows, nsk);
             if (params->M > 32) {
                 hc_up_mix_fp8_w8a8_m64<<<128, dim3(32, 2), 0, cudaStreamPerThread>>>(*params, g_hc_lq, g_hc_ls);
             } else {

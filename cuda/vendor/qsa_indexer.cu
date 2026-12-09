@@ -755,7 +755,7 @@ __global__ void qsa_score_multi_kernel(
 
 __global__ void qsa_topk_multi_kernel(
     const float* scores, int* block_idx, int* expanded,
-    const int* dpos_slots, int K) {
+    const int* dpos_slots, int K, int use_radix) {
     int t = (int)blockIdx.x;
     int b = (int)blockIdx.y;
     int position = dpos_slots[b] + t;
@@ -766,7 +766,42 @@ __global__ void qsa_topk_multi_kernel(
     const float* sc = scores + (size_t)m * kQsaMaxComp;
     int* bi = block_idx + (size_t)m * 512;
     int* ex = expanded + (size_t)m * 2052;
-    qsa_topk512_exact(sc, bi, ex, ncomp, position);
+    __shared__ int si[512];
+    if (ncomp <= 512) {
+        for (int r = threadIdx.x; r < 512; r += blockDim.x) si[r] = r;
+        __syncthreads();
+    } else if (use_radix) {
+        tf_topk::select_row<256, int>(sc, (int64_t)ncomp, 512, si);
+    } else {
+        qsa_topk512_exact(sc, bi, ex, ncomp, position);
+        return;
+    }
+    int block_topk = 512;
+    int nwrite = block_topk < ncomp ? block_topk : ncomp;
+    for (int r = threadIdx.x; r < block_topk; r += (int)blockDim.x) {
+        bi[r] = (r < nwrite) ? si[r] : -1;
+    }
+    const int ratio = 4;
+    int expanded_count = nwrite * ratio;
+    int tail_start = ((position + 1) / ratio) * ratio;
+    int tail_count = (position + 1) - tail_start;
+    int output_width = block_topk * ratio + ratio - 1;
+    for (int col = threadIdx.x; col < output_width; col += (int)blockDim.x) {
+        int token = -1;
+        if (col < expanded_count) {
+            int br = col >> 2;
+            int off = col & 3;
+            int blk = si[br];
+            token = (blk >= 0) ? (blk * ratio + off) : -1;
+        } else {
+            int tail_off = col - expanded_count;
+            if (tail_off < tail_count && tail_off < ratio - 1) token = tail_start + tail_off;
+        }
+        ex[col] = token;
+    }
+    if (threadIdx.x == 0) {
+        ex[output_width] = expanded_count + tail_count;
+    }
 }
 
 extern "C" int qwen4_launch_qsa_score_topk_multi(
@@ -778,6 +813,6 @@ extern "C" int qwen4_launch_qsa_score_topk_multi(
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) return (int)e;
     qsa_topk_multi_kernel<<<dim3(K, B), 256, 0, cudaStreamPerThread>>>(
-        scores, block_idx, expanded, dpos_slots, K);
+        scores, block_idx, expanded, dpos_slots, K, qsa_radix_enabled());
     return (int)cudaGetLastError();
 }

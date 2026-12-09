@@ -996,7 +996,7 @@ extern "C" int qwen4_dense_fp8(const float* x, const unsigned char* w, const flo
     constexpr int TILE32 = 256;
     int chunks = (M + 7) / 8;
 
-    if (g_w8a8 && N < 100000 && K <= 8192 && (K % 256) == 0) {
+    if (g_w8a8 && K <= 8192 && (K % 256) == 0) {
         quant_x_e4m3_k<<<M, 256, 0, cudaStreamPerThread>>>(x, g_xq, g_xs, M, K);
         if (M > 32) {
             constexpr int WARPS = 4;

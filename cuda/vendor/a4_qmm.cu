@@ -23,9 +23,38 @@ static float *g_tk_vals = nullptr;
 static int g_force_sk1 = 0;
 static int g_qmm_ready = 0;
 
-static __global__ void f32_to_bf16_k(const float *x, __nv_bfloat16 *y, int n) {
+static __global__ void __launch_bounds__(256)
+f32_to_bf16_and_group_sums_k(const float *__restrict__ x, __nv_bfloat16 *__restrict__ y,
+                             float *__restrict__ xs, int K) {
+    const int64_t r = blockIdx.x;
+    const int c = (int)blockIdx.y * (int)blockDim.x + (int)threadIdx.x; // 8 values
+    const bool live = 8 * c < K;
+    float v[8];
+    if (live) {
+        const float4 a = *reinterpret_cast<const float4 *>(x + r * K + 8 * c);
+        const float4 b = *reinterpret_cast<const float4 *>(x + r * K + 8 * c + 4);
+        v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+        v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = 0.f;
+    }
+    const uint4 op = tf_common::pack8(v);
+    if (live) *reinterpret_cast<uint4 *>(y + r * K + 8 * c) = op;
+    const float s = tf_common::group_sum8(op, live);
+    if (live && (c & 7) == 0) xs[r * (K / 64) + c / 8] = s;
+}
+
+static __global__ void bf16_to_f32_contig_vec(const __nv_bfloat16 *__restrict__ src, float *__restrict__ dst, int n8) {
     int i = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
-    if (i < n) y[i] = __float2bfloat16(x[i]);
+    if (i >= n8) return;
+    uint4 u = reinterpret_cast<const uint4 *>(src)[i];
+    float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&u.x));
+    float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&u.y));
+    float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&u.z));
+    float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&u.w));
+    reinterpret_cast<float4 *>(dst)[i * 2 + 0] = make_float4(f0.x, f0.y, f1.x, f1.y);
+    reinterpret_cast<float4 *>(dst)[i * 2 + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
 }
 
 static __global__ void bf16_cols_to_f32(const __nv_bfloat16 *src, int src_cols, float *dst, int dst_cols, int src0,
@@ -88,10 +117,7 @@ static int a4_launch(const float *X, const void *w, const void *scales, const vo
                        int K, int npad, int wcol, int ncols) {
     if (M < 1 || M > 64 || K < 64 || (K & 63) || ncols < 1 || (wcol & 63)) return 2;
     if (qmm_ready()) return 1;
-    int nX = M * K;
-    f32_to_bf16_k<<<(nX + 255) / 256, 256, 0, cudaStreamPerThread>>>(X, g_xbf, nX);
-    long long ld = K;
-    tf_group_sums_rows<<<dim3(M, (K / 8 + 255) / 256), 256, 0, cudaStreamPerThread>>>(g_xbf, ld, g_xs, K);
+    f32_to_bf16_and_group_sums_k<<<dim3(M, (K / 8 + 255) / 256), 256, 0, cudaStreamPerThread>>>(X, g_xbf, g_xs, K);
 
     int kg = K / 64;
     int tile0 = wcol / 64;
@@ -152,8 +178,13 @@ extern "C" int a4_qmm_slice(const float *X, const void *w, const void *scales, c
     if (rc) return rc;
     int width = ncols - src_skip;
     int nout = M * width;
-    bf16_cols_to_f32<<<(nout + 255) / 256, 256, 0, cudaStreamPerThread>>>(g_ybf, ncols, Y, dst_cols, src_skip, width,
-                                                                          dst_col, M);
+    if (src_skip == 0 && dst_col == 0 && width == ncols && width == dst_cols && (nout & 7) == 0) {
+        int n8 = nout >> 3;
+        bf16_to_f32_contig_vec<<<(n8 + 255) / 256, 256, 0, cudaStreamPerThread>>>(g_ybf, Y, n8);
+    } else {
+        bf16_cols_to_f32<<<(nout + 255) / 256, 256, 0, cudaStreamPerThread>>>(g_ybf, ncols, Y, dst_cols, src_skip, width,
+                                                                              dst_col, M);
+    }
     return 0;
 }
 

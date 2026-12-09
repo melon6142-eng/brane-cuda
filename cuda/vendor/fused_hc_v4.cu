@@ -389,21 +389,26 @@ __global__ void hc_combine_norm_quant_wide_bf(
     float ss = 0.f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        int base = t * 16 + i * 4;
+        int base = i * 512 + t * 4;
         uint2 raw = *reinterpret_cast<const uint2*>(src + base);
-        __nv_bfloat162 h0 = *reinterpret_cast<__nv_bfloat162*>(&raw.x);
-        __nv_bfloat162 h1 = *reinterpret_cast<__nv_bfloat162*>(&raw.y);
-        float fv[4] = {__bfloat162float(h0.x), __bfloat162float(h0.y), __bfloat162float(h1.x), __bfloat162float(h1.y)};
-        __nv_bfloat16 pb[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float hh = fv[j];
-            if (p.has_prev) hh += blk[base + j] * scale;
-            hv[i * 4 + j] = hh;
-            ss += hh * hh;
-            pb[j] = __float2bfloat16(hh);
-        }
-        *reinterpret_cast<uint2*>(hout + base) = *reinterpret_cast<const uint2*>(pb);
+        float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+        float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+        float4 bv = p.has_prev ? *reinterpret_cast<const float4*>(blk + base) : make_float4(0.f, 0.f, 0.f, 0.f);
+        float h0 = p.has_prev ? (f0.x + bv.x * scale) : f0.x;
+        float h1 = p.has_prev ? (f0.y + bv.y * scale) : f0.y;
+        float h2 = p.has_prev ? (f1.x + bv.z * scale) : f1.x;
+        float h3 = p.has_prev ? (f1.y + bv.w * scale) : f1.y;
+        hv[i * 4 + 0] = h0;
+        hv[i * 4 + 1] = h1;
+        hv[i * 4 + 2] = h2;
+        hv[i * 4 + 3] = h3;
+        ss += h0 * h0 + h1 * h1 + h2 * h2 + h3 * h3;
+        __nv_bfloat162 o0 = __floats2bfloat162_rn(h0, h1);
+        __nv_bfloat162 o1 = __floats2bfloat162_rn(h2, h3);
+        uint2 out_u;
+        out_u.x = *reinterpret_cast<const unsigned int*>(&o0);
+        out_u.y = *reinterpret_cast<const unsigned int*>(&o1);
+        *reinterpret_cast<uint2*>(hout + base) = out_u;
     }
     for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
     __shared__ float smem[4][4];
@@ -413,11 +418,18 @@ __global__ void hc_combine_norm_quant_wide_bf(
     float inv = rsqrtf(stream_ss * (1.f / 2048.f) + 1e-6f);
     float amax = 0.f;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        int idx = t * 16 + i;
-        float v = hv[i] * inv * (1.f + nw[idx]);
-        hv[i] = v;
-        amax = fmaxf(amax, fabsf(v));
+    for (int i = 0; i < 4; ++i) {
+        int base = i * 512 + t * 4;
+        float4 w4 = *reinterpret_cast<const float4*>(nw + base);
+        float v0 = hv[i * 4 + 0] * inv * (1.f + w4.x);
+        float v1 = hv[i * 4 + 1] * inv * (1.f + w4.y);
+        float v2 = hv[i * 4 + 2] * inv * (1.f + w4.z);
+        float v3 = hv[i * 4 + 3] * inv * (1.f + w4.w);
+        hv[i * 4 + 0] = v0;
+        hv[i * 4 + 1] = v1;
+        hv[i * 4 + 2] = v2;
+        hv[i * 4 + 3] = v3;
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
     }
     for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
     __shared__ float smax[16];
@@ -438,16 +450,19 @@ __global__ void hc_combine_norm_quant_wide_bf(
     __nv_bfloat16* xbf_dst = xn_bf + ((size_t)m * 8192 + (size_t)s * 2048);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        int base = t * 16 + i * 4;
+        int base = i * 512 + t * 4;
+        float v0 = hv[i * 4 + 0], v1 = hv[i * 4 + 1], v2 = hv[i * 4 + 2], v3 = hv[i * 4 + 3];
+        __nv_bfloat162 o0 = __floats2bfloat162_rn(v0, v1);
+        __nv_bfloat162 o1 = __floats2bfloat162_rn(v2, v3);
+        uint2 out_u;
+        out_u.x = *reinterpret_cast<const unsigned int*>(&o0);
+        out_u.y = *reinterpret_cast<const unsigned int*>(&o1);
+        *reinterpret_cast<uint2*>(xbf_dst + base) = out_u;
         unsigned char qb[4];
-        __nv_bfloat16 pb2[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float v = hv[i * 4 + j];
-            pb2[j] = __float2bfloat16(v);
-            qb[j] = (unsigned char)__nv_cvt_float_to_fp8(v * inv_s, __NV_SATFINITE, __NV_E4M3);
-        }
-        *reinterpret_cast<uint2*>(xbf_dst + base) = *reinterpret_cast<const uint2*>(pb2);
+        qb[0] = (unsigned char)__nv_cvt_float_to_fp8(v0 * inv_s, __NV_SATFINITE, __NV_E4M3);
+        qb[1] = (unsigned char)__nv_cvt_float_to_fp8(v1 * inv_s, __NV_SATFINITE, __NV_E4M3);
+        qb[2] = (unsigned char)__nv_cvt_float_to_fp8(v2 * inv_s, __NV_SATFINITE, __NV_E4M3);
+        qb[3] = (unsigned char)__nv_cvt_float_to_fp8(v3 * inv_s, __NV_SATFINITE, __NV_E4M3);
         *reinterpret_cast<uint1*>(xq_dst + base) = *reinterpret_cast<const uint1*>(qb);
     }
 }

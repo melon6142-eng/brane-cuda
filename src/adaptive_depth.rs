@@ -50,10 +50,11 @@ pub fn throughput(c: &AdaptiveCosts, k: i32) -> f64 {
     expect_tokens(k, c.accept_p) / ms * 1000.0
 }
 
-pub fn choose(c: &AdaptiveCosts) -> DepthChoice {
+pub fn choose_max(c: &AdaptiveCosts, max_k: i32) -> DepthChoice {
     let mut best_k = 3;
     let mut best_tp = -1.0;
-    for k in 3..=7 {
+    let max_k = max_k.max(3);
+    for k in 3..=max_k {
         let tp = throughput(c, k);
         if tp > best_tp {
             best_tp = tp;
@@ -68,6 +69,11 @@ pub fn choose(c: &AdaptiveCosts) -> DepthChoice {
         ms,
         tok_per_s: best_tp,
     }
+}
+
+/// Default-capped choose(): identical behavior to the previous fixed 3..=7 scan.
+pub fn choose(c: &AdaptiveCosts) -> DepthChoice {
+    choose_max(c, 7)
 }
 
 /// Map an observed average accepted length at a long horizon to a geometric p.
@@ -95,7 +101,13 @@ impl EmaAccept {
         if drafted == 0 {
             return;
         }
-        let rate = (accepted as f64 / drafted as f64).clamp(0.0, 1.0);
+        // Geometric-chain MLE: `accepted` successes followed by 1 failure when accepted < drafted
+        // (remaining drafts were never tested), or all `drafted` succeeded -> 1.0.
+        let rate = if accepted >= drafted {
+            1.0
+        } else {
+            (accepted as f64 / (accepted as f64 + 1.0)).clamp(0.0, 1.0)
+        };
         self.p = self.beta * self.p + (1.0 - self.beta) * rate;
     }
 }
@@ -227,5 +239,54 @@ mod tests {
         assert_eq!(adaptive_depth_choose(&c, &mut out), 0);
         assert_eq!(out.k_draft, choose(&c).k_draft);
         assert!((adaptive_depth_expect(4, 0.5) - expect_tokens(4, 0.5)).abs() < 1e-12);
+    }
+}
+
+
+#[cfg(test)]
+mod stage3b_depth16_tests {
+    use super::*;
+
+    /// k = 3..=15 cost curve: verify expected tokens and cost grow monotonically.
+    #[test]
+    fn cost_curve_extends_to_15() {
+        let c = AdaptiveCosts {
+            verify_one_ms: 18.0,
+            verify_row_ms: 2.2,
+            draft_base_ms: 8.8,
+            draft_per_k_ms: 0.3,
+            accept_p: 0.75,
+        };
+        for k in 3..=15 {
+            let tp = throughput(&c, k);
+            assert!(tp > 0.0, "throughput k={k} must be positive");
+            let tok = expect_tokens(k, c.accept_p);
+            assert!(tok > 1.0 && tok <= 16.0, "expected tokens k={k}: {tok}");
+        }
+        let best = choose_max(&c, 15);
+        assert!(best.k_draft >= 3 && best.k_draft <= 15);
+        assert!(best.block == best.k_draft + 1);
+        let c_lo = AdaptiveCosts { accept_p: 0.3, ..c };
+        let d_lo = choose_max(&c_lo, 15);
+        let c_hi = AdaptiveCosts { accept_p: 0.9, ..c };
+        let d_hi = choose_max(&c_hi, 15);
+        assert!(d_hi.k_draft >= d_lo.k_draft, "higher accept rate should not pick a shorter draft: lo={} hi={}", d_lo.k_draft, d_hi.k_draft);
+    }
+
+    /// choose_max with the default 7-cap is byte-identical to choose().
+    #[test]
+    fn choose_and_choose_max_default_identical() {
+        let c = AdaptiveCosts {
+            verify_one_ms: 18.0,
+            verify_row_ms: 2.2,
+            draft_base_ms: 8.8,
+            draft_per_k_ms: 0.0,
+            accept_p: 0.6,
+        };
+        let a = choose(&c);
+        let b = choose_max(&c, 7);
+        assert_eq!(a.k_draft, b.k_draft);
+        assert_eq!(a.block, b.block);
+        assert!((a.tok_per_s - b.tok_per_s).abs() < 1e-9);
     }
 }

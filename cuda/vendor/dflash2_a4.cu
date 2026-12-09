@@ -449,14 +449,18 @@ static __global__ void fill_block_k(float *h, const float *anchor, const float *
 
 static __device__ __forceinline__ void consider(float *v, int *id, float nv, int ni) {
     if (nv < v[TOPK - 1] || (nv == v[TOPK - 1] && ni >= id[TOPK - 1])) return;
-    int pos = TOPK - 1;
-    while (pos > 0 && (nv > v[pos - 1] || (nv == v[pos - 1] && ni < id[pos - 1]))) {
-        v[pos] = v[pos - 1];
-        id[pos] = id[pos - 1];
-        --pos;
+    v[TOPK - 1] = nv;
+    id[TOPK - 1] = ni;
+    #pragma unroll
+    for (int i = TOPK - 1; i > 0; --i) {
+        float tv = v[i], pv = v[i - 1];
+        int ti = id[i], pi = id[i - 1];
+        bool gt = (tv > pv) || (tv == pv && ti < pi);
+        v[i]     = gt ? pv : tv;
+        v[i - 1] = gt ? tv : pv;
+        id[i]     = gt ? pi : ti;
+        id[i - 1] = gt ? ti : pi;
     }
-    v[pos] = nv;
-    id[pos] = ni;
 }
 
 template <typename T>
@@ -595,11 +599,26 @@ static __global__ void topk_bf_part_k(const __nv_bfloat16 *__restrict__ y, int c
     }
 }
 
+static int df_span_segs(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        int v = 8;
+        if (const char *e = std::getenv("QWEN4_DF_SPAN_SEGS")) {
+            int p = std::atoi(e);
+            if (p >= 2 && p <= 8) v = p;
+        }
+        cached = v;
+        std::fprintf(stderr, "DFLASH_SPAN_SEGS %d (cols=%d)\n", cached, cached * 12288);
+    }
+    return cached;
+}
+
 static __global__ void topk_bf_span_part_k(
     const __nv_bfloat16 *__restrict__ y0,
     const __nv_bfloat16 *__restrict__ y1,
     int *__restrict__ p_ids,
-    float *__restrict__ p_vals)
+    float *__restrict__ p_vals,
+    int n_segs)
 {
     int row = (int)blockIdx.x;
     int seg = (int)blockIdx.y;
@@ -611,10 +630,10 @@ static __global__ void topk_bf_span_part_k(
         li[i] = 0x7fffffff;
     }
     float cut = -1e30f;
-    if (seg < 8) {
+    if (seg < n_segs) {
         int c0 = seg * 12288;
         int c1 = c0 + 12288;
-        const __nv_bfloat16 *rowp = y0 + (size_t)row * 98304;
+        const __nv_bfloat16 *rowp = y0 + (size_t)row * ((size_t)n_segs * 12288);
         for (int c = c0 + lane * 4; c < c1; c += 512) {
             uint2 u = *reinterpret_cast<const uint2 *>(rowp + c);
             float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&u.x));
@@ -664,7 +683,7 @@ static __global__ void topk_bf_span_part_k(
         __syncthreads();
     }
     if (lane == 0) {
-        int ob = (row * 9 + seg) * TOPK;
+        int ob = (row * (n_segs + 1) + seg) * TOPK;
         for (int i = 0; i < TOPK; ++i) {
             p_ids[ob + i] = li[i];
             p_vals[ob + i] = lv[i];
@@ -687,6 +706,13 @@ static __global__ void topk_merge_parts_k(const int *__restrict__ p_ids, const f
             li[i] = p_ids[ib + i];
             sv[lane * TOPK + i] = lv[i];
             si[lane * TOPK + i] = li[i];
+        }
+    } else if (lane < 9) {
+        for (int i = 0; i < TOPK; ++i) {
+            lv[i] = -1e30f;
+            li[i] = 0x7fffffff;
+            sv[lane * TOPK + i] = -1e30f;
+            si[lane * TOPK + i] = 0x7fffffff;
         }
     }
     __syncthreads();
@@ -1527,13 +1553,15 @@ static int launch_head() {
     copy_plain_k<<<((BLOCK - 1) * H + 255) / 256, 256>>>(d_h + H, d_u, (BLOCK - 1) * H);
     int rc;
     if (g_span) {
-        rc = a4_qmm_bf(d_u, g_mat[6].a4, g_mat[6].a4s, g_mat[6].a4b, a4_ybf(), 8, g_mat[6].cols, g_mat[6].npad, 0, 98304);
+        int n_segs = df_span_segs();
+        int span0_cols = n_segs * 12288;
+        rc = a4_qmm_bf(d_u, g_mat[6].a4, g_mat[6].a4s, g_mat[6].a4b, a4_ybf(), 8, g_mat[6].cols, g_mat[6].npad, 0, span0_cols);
         if (rc) { std::fprintf(stderr, "a4 head span0 %d\n", rc); return 1; }
         rc = a4_qmm_bf(d_u, g_mat[6].a4, g_mat[6].a4s, g_mat[6].a4b, a4_ytmp(), 8, g_mat[6].cols, g_mat[6].npad, 248000, 320);
         if (rc) { std::fprintf(stderr, "a4 head span1 %d\n", rc); return 1; }
-        topk_bf_span_part_k<<<dim3(BLOCK - 1, 9), 128, 0, cudaStreamPerThread>>>(
-            (const __nv_bfloat16 *)a4_ybf(), (const __nv_bfloat16 *)a4_ytmp(), d_topk_p_ids, d_topk_p_vals);
-        topk_merge_parts_k<<<BLOCK - 1, 128, 0, cudaStreamPerThread>>>(d_topk_p_ids, d_topk_p_vals, d_ids, d_vals, 9);
+        topk_bf_span_part_k<<<dim3(BLOCK - 1, n_segs + 1), 128, 0, cudaStreamPerThread>>>(
+            (const __nv_bfloat16 *)a4_ybf(), (const __nv_bfloat16 *)a4_ytmp(), d_topk_p_ids, d_topk_p_vals, n_segs);
+        topk_merge_parts_k<<<BLOCK - 1, 128, 0, cudaStreamPerThread>>>(d_topk_p_ids, d_topk_p_vals, d_ids, d_vals, n_segs + 1);
     } else {
         rc = a4_qmm_bf(d_u, g_mat[6].a4, g_mat[6].a4s, g_mat[6].a4b, a4_ybf(), 8, g_mat[6].cols, g_mat[6].npad, 0, V);
         if (rc) { std::fprintf(stderr, "a4 head full %d\n", rc); return 1; }
@@ -1669,34 +1697,65 @@ static __global__ void walk_k_batch_dev(const float *hp, const int *ids, const f
                                         const __nv_bfloat16 *pred, const __nv_bfloat16 *succ,
                                         const int *anchor_ids, int *tokens) {
     int b = (int)blockIdx.x;
-    int lane = (int)threadIdx.x;
+    int tid = (int)threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
     const float *hp_b = hp + (size_t)b * (BLOCK - 1) * 256;
     const int *ids_b = ids + (size_t)b * (BLOCK - 1) * TOPK;
     const float *vals_b = vals + (size_t)b * (BLOCK - 1) * TOPK;
     int *tok_b = tokens + b * (BLOCK - 1);
-    int prev = -1;
+    __shared__ float sa[256];
+    __shared__ float w_best[8];
+    __shared__ int w_bi[8];
+    __shared__ int s_prev;
+    if (tid == 0) s_prev = -1;
+    __syncthreads();
     int anchor = anchor_ids[b];
     for (int step = 0; step < BLOCK - 1; ++step) {
-        int pred_id = step == 0 ? anchor : ids_b[(step - 1) * TOPK + prev];
-        int bi = 0;
+        int pred_id = (step == 0) ? anchor : ids_b[(step - 1) * TOPK + s_prev];
+        sa[tid] = __bfloat162float(pred[(size_t)pred_id * 256 + tid]) * hp_b[(size_t)step * 256 + tid];
+        __syncthreads();
         float best = -1e30f;
-        for (int c = 0; c < TOPK; ++c) {
+        int bi = TOPK;
+        const float4 a0 = reinterpret_cast<const float4*>(sa)[lane * 2 + 0];
+        const float4 a1 = reinterpret_cast<const float4*>(sa)[lane * 2 + 1];
+        for (int c = warp; c < TOPK; c += 8) {
             int sid = ids_b[step * TOPK + c];
-            float pdot = 0.f;
-            for (int d = lane; d < 256; d += 32) {
-                float a = __bfloat162float(pred[(size_t)pred_id * 256 + d]) * hp_b[(size_t)step * 256 + d];
-                float sv = __bfloat162float(succ[(size_t)sid * 256 + d]);
-                pdot += a * sv;
-            }
-            for (int off = 16; off > 0; off >>= 1) pdot += __shfl_xor_sync(0xffffffff, pdot, off);
+            uint4 u = reinterpret_cast<const uint4*>(succ + (size_t)sid * 256)[lane];
+            float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+            float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+            float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.z));
+            float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.w));
+            float pdot = fmaf(a0.x, f0.x, fmaf(a0.y, f0.y,
+                         fmaf(a0.z, f1.x, fmaf(a0.w, f1.y,
+                         fmaf(a1.x, f2.x, fmaf(a1.y, f2.y,
+                         fmaf(a1.z, f3.x, a1.w * f3.y)))))));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) pdot += __shfl_xor_sync(0xffffffffu, pdot, off);
             float s = vals_b[step * TOPK + c] + pdot;
-            if (s > best) {
+            if (s > best || (s == best && c < bi)) {
                 best = s;
                 bi = c;
             }
         }
-        prev = bi;
-        if (lane == 0) tok_b[step] = ids_b[step * TOPK + prev];
+        if (lane == 0) {
+            w_best[warp] = best;
+            w_bi[warp] = bi;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float gb = -1e30f;
+            int gbi = 0;
+            for (int w = 0; w < 8; ++w) {
+                if (w_best[w] > gb || (w_best[w] == gb && w_bi[w] < gbi)) {
+                    gb = w_best[w];
+                    gbi = w_bi[w];
+                }
+            }
+            s_prev = gbi;
+            tok_b[step] = ids_b[step * TOPK + gbi];
+        }
+        __syncthreads();
     }
 }
 
@@ -1782,13 +1841,15 @@ static int draft_tail_batch(int B) {
         float *vp = d_vals + (size_t)off * TOPK;
         int rc;
         if (g_span) {
-            rc = a4_qmm_bf(up, g_mat[6].a4, g_mat[6].a4s, g_mat[6].a4b, a4_ybf(), sub_head, g_mat[6].cols, g_mat[6].npad, 0, 98304);
+            int n_segs = df_span_segs();
+            int span0_cols = n_segs * 12288;
+            rc = a4_qmm_bf(up, g_mat[6].a4, g_mat[6].a4s, g_mat[6].a4b, a4_ybf(), sub_head, g_mat[6].cols, g_mat[6].npad, 0, span0_cols);
             if (rc) { std::fprintf(stderr, "a4 head span0 B=%d %d\n", B, rc); return 1; }
             rc = a4_qmm_bf(up, g_mat[6].a4, g_mat[6].a4s, g_mat[6].a4b, a4_ytmp(), sub_head, g_mat[6].cols, g_mat[6].npad, 248000, 320);
             if (rc) { std::fprintf(stderr, "a4 head span1 B=%d %d\n", B, rc); return 1; }
-            topk_bf_span_part_k<<<dim3(sub_act, 9), 128, 0, cudaStreamPerThread>>>(
-                (const __nv_bfloat16 *)a4_ybf(), (const __nv_bfloat16 *)a4_ytmp(), d_topk_p_ids, d_topk_p_vals);
-            topk_merge_parts_k<<<sub_act, 128, 0, cudaStreamPerThread>>>(d_topk_p_ids, d_topk_p_vals, ip, vp, 9);
+            topk_bf_span_part_k<<<dim3(sub_act, n_segs + 1), 128, 0, cudaStreamPerThread>>>(
+                (const __nv_bfloat16 *)a4_ybf(), (const __nv_bfloat16 *)a4_ytmp(), d_topk_p_ids, d_topk_p_vals, n_segs);
+            topk_merge_parts_k<<<sub_act, 128, 0, cudaStreamPerThread>>>(d_topk_p_ids, d_topk_p_vals, ip, vp, n_segs + 1);
         } else {
             rc = a4_qmm_bf(up, g_mat[6].a4, g_mat[6].a4s, g_mat[6].a4b, a4_ybf(), sub_head, g_mat[6].cols, g_mat[6].npad, 0, V);
             if (rc) { std::fprintf(stderr, "a4 head full B=%d %d\n", B, rc); return 1; }
@@ -1796,7 +1857,7 @@ static int draft_tail_batch(int B) {
         }
     }
     if (gemv(d_u, 3, d_hp, M_act, false)) return 1;
-    walk_k_batch_dev<<<B, 32, 0, cudaStreamPerThread>>>(d_hp, d_ids, d_vals, g_mat[4].bf, g_mat[5].bf, d_b_anchor_id, d_tok);
+    walk_k_batch_dev<<<B, 256, 0, cudaStreamPerThread>>>(d_hp, d_ids, d_vals, g_mat[4].bf, g_mat[5].bf, d_b_anchor_id, d_tok);
     return (int)cudaGetLastError();
 }
 

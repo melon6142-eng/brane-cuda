@@ -1,55 +1,76 @@
 # qwen4-rs
 
-Pure Rust `std` + CUDA `sm_121a` inference engine for **Qwen4-35B-A3B** (NVFP4 / selective-FP8 quantisation) on NVIDIA DGX Spark (SM-121a / Blackwell).
+Pure Rust `std` + CUDA `sm_121a` inference engine for **Qwen4-35B-A3B** (`RadixArk/Qwen4-35B-A3B-NVFP4`) on NVIDIA DGX Spark (`GB10`, SM-121a Blackwell, 128 GB unified LPDDR5X).
 
-- **Runtime**: hand-written Rust `std` (no external crates). The build is a single `build.rs` that invokes `nvcc` (default target `sm_121a`, override with `QWEN4_ARCH`) and archives `cuda/kernels.cu` + selected `cuda/vendor/*.cu` into a static lib that Rust links at build time.
-- **Model**: 40 layers (Qwen4 Gated DeltaNet / GDN + QSA + PLE), 248,320-token vocab, BF16 KV cache. BF16 residual stream (Sprint 3B), selective FP8 dense matmuls, W4A4 (`--moe-mode w4a4`) routed MoE experts, BF16 SSM temporal state.
-- **Speculative decoding**: DFlash2 (`--spec dflash2`, default `a4-all`, span 1, tap `next_attn`), with MTP (`--spec mtp`) and N-gram (`--spec ngram`) fallbacks; **adaptive depth** (`--adaptive-depth`) and EMA-based depth control (`QWEN4_EMA_BETA`), plus recurrent-depth looping (`--loop-depth`).
-- **Prefix cache**: device-side prefix reuse keyed on SRPT prefill chunks (`--prefix-cache-gb`).
-- **Adaptive depth**: chained EMA draft/write-out (`QWEN4_ADAPT_V1`, `QWEN4_ADAPT_VROW`, `QWEN4_ADAPT_DRAFT`).
-- **Sprint 3B additions**: BF16 residual-stream tile path for prefill (`M > 64`) guarded by `QWEN4_HC_BF16` (default 1) and `QWEN4_HC_TILE` (default 512); 8-bit radix Select Top-K in QSA (`QWEN4_QSA_RADIX`, default 1) with per-span profile split (`QWEN4_SUBPROFILE=1` → `qsa-idx-score` / `qsa-topk` / `qsa-attention`); QSA attention 3-mode dispatch (`QWEN4_QSA_ATTN_PIPE`, default 0 = existing fused kernel). Idle/loop/decode paths (`M <= 64`) and CUDA-graph capture remain 100% FP32.
+- **Zero-crate Rust runtime**: hand-written Rust `std` HTTP/SSE OpenAI-compatible server (`src/serve.rs`), continuous batching + SRPT chunked prefill scheduler (`src/generate.rs`), device prefix cache, and single `build.rs` invoking `nvcc` (`sm_121a`).
+- **Native Blackwell NVFP4 (`mma.sync.aligned.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3`)**:
+  - **Routed MoE experts**: W4A4 (`--moe-mode w4a4 --fp8-act`) across all 40 layers.
+  - **All 160 Dense projections (`QWEN4_DENSE_NVFP4=2`)**: 16-element `UE4M3` block scales + nonlinear `E2M1` + per-row weight scales (`756.29 MiB`) for `M <= 64`, seamlessly falling back to selective FP8/BF16 Tensor Core GEMMs on large prefill tiles.
+  - **All 80 Hyper-Connection blocks (`QWEN4_HC_NVFP4=1`, `M <= 64`)**: 4-kernel fused NVFP4 pipeline (`hc_combine_norm_nvfp4_k` ? `hc_down_nvfp4_w4a4_k` ? `hc_down_reduce_nvfp4_k` ? `hc_up_mix_nvfp4_w4a4_k`, `188.21 MiB`).
+- **Attention, GDN & LM Head**:
+  - **QSA FlashDecoding Split-K (`QWEN4_QSA_SPLITS=8`)**: sequence-split GQA-8 FlashDecoding + exact online-softmax merge saturating all 48 GB10 SMs at low decode `M`, paired with vectorized sparse QSA over 131K context.
+  - **BF16 Gated DeltaNet (GDN)**: fused multi-slot conv/gate/temporal/replay CUDA kernels (`--ssm-dtype bf16`).
+  - **Full 248,320-vocab Affine-4 LM Head (`--lm-head a4`)**: full multilingual token coverage (including Korean/CJK) with fused `f32_to_bf16_and_group_sums_k` quantization and GPU-resident Embedding/PLE gather (`QWEN4_PLE_GPU=1`).
+- **DFlash2 Speculative Decoding (`--spec dflash2 --dflash-mode a4-all --dflash-span 1 --dflash-tap next_attn`)**:
+  - CUDA-graph-captured batched draft rounds, register-only unrolled Top-16 selection (`topk_bf_span_part_k`), 8-warp vectorized `uint4` tree/chain walk (`walk_k_batch_dev`), and adaptive speculative depth (`--adaptive-depth`).
 
-## Build
+## Build & Test
 
-Requirements: `nvcc` (CUDA 13.x) with `sm_121a` support, `ar`, Rust 1.78+ (no cargo dependencies). TensorFold Apache-2.0 headers (commit `c05d9ff3`, ref tree read at compile time, unmodified) are noted in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+Requirements: `nvcc` (CUDA 13.x with `sm_121a`), `ar`, Rust 1.78+ (no external Cargo crates). Third-party Apache-2.0 kernel/header attributions are documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ```bash
 cd /home/tt/src/qwen4-rs
-env PATH=/home/tt/.cargo/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-  cargo build --release
+export PATH="$HOME/.cargo/bin:/usr/local/cuda/bin:$PATH"
+cargo build --release
+cargo test --release   # 36/36 unit tests
 ```
 
-Runtime tests: `cargo test` (23/23).
-
-## Sprint 3B launch command (winning config, port 8000)
+## Production Launch (DGX Spark / GB10, port 8000)
 
 ```bash
-QWEN4_DECODE_PREFILL_CHUNK=3072 QWEN4_DECODE_ROUNDS=4 \
-QWEN4_ADAPT_V1=21.9 QWEN4_ADAPT_VROW=1.0 QWEN4_ADAPT_DRAFT=2.7 QWEN4_EMA_BETA=0.65 \
-nohup target/release/qwen4-rs serve \
-  --model /home/tt/models/Qwen4-35B-A3B-NVFP4 --dense fp8-selective \
-  --host 0.0.0.0 --port 8000 --max-batch 16 --slot-max-seq 135168 \
-  --cuda-graph --moe-mode w4a4 --fp8-act --ssm-dtype bf16 \
-  --spec dflash2 --dflash-mode a4-all --dflash-span 1 --dflash-tap next_attn \
-  --ple-ram --prefix-cache-gb 6 --prefill-chunk 4096 --adaptive-depth --lm-head fp8 \
-  > /tmp/p27_final.log 2>&1 &
+./scripts/serve_spark1.sh
 ```
 
-`--lm-head fp8` is the winning decode head (no A4 head on the box); enable prefix cache with `--prefix-cache-gb` (>0) to reuse SRPT chunks. Optional env: `QWEN4_QSA_CUBLAS=1` (not adopted; slower at 32K/131K), `QWEN4_SUBPROFILE=1` (per-span timing), `QWEN4_HC_BF16=0` (disable bf16 prefill stream), `QWEN4_HC_TILE=<64..1024>`.
+Equivalent explicit command:
+
+```bash
+QWEN4_DENSE_A4=0 QWEN4_DENSE_NVFP4=2 QWEN4_DENSE_NVFP4_MAX_M=64 \
+QWEN4_HC_NVFP4=1 QWEN4_LM_NVFP4=0 QWEN4_PLE_GPU=1 \
+QWEN4_QSA_RADIX=0 QWEN4_QSA_SPLITS=8 QWEN4_DF_SPAN_SEGS=8 \
+./target/release/qwen4-rs serve \
+  --model /home/tt/models/Qwen4-35B-A3B-NVFP4 \
+  --dense fp8-selective --host 0.0.0.0 --port 8000 \
+  --max-batch 12 --slot-max-seq 135168 --cuda-graph \
+  --moe-mode w4a4 --fp8-act --ssm-dtype bf16 \
+  --spec dflash2 --dflash-mode a4-all --dflash-span 1 --dflash-tap next_attn \
+  --ple-ram --prefix-cache-gb 4 --prefill-chunk 8192 \
+  --adaptive-depth --lm-head a4
+```
+
+## Verified SparkModelBench v5 Receipt (`1x NVIDIA DGX Spark GB10`)
+
+Full 7-lane receipt stored in [`results/sparkmodelbench-v5/CARD.md`](results/sparkmodelbench-v5/CARD.md) and [`results/sparkmodelbench-v5/rigmark.card.txt`](results/sparkmodelbench-v5/rigmark.card.txt):
+
+- **Single-Stream Decode (15/15 RigMark gates)**:
+  - **Prose**: **101.04 tok/s** (`99.8?102.1 tok/s`, 5/5)
+  - **Code**: **165.75 tok/s** (`153.0?169.2 tok/s`, 5/5)
+  - **Structured JSON**: **228.84 tok/s** (`196.1?247.1 tok/s`, 5/5)
+- **Concurrent Code Generation**: **C1 146.60** ? **C2 206.00** ? **C4 259.94** ? **C8 317.82 tok/s** (peak `342.1 tok/s`)
+- **Staggered C4**: **24.70 s** median wall (`0.50 s` longest visible gap, 4/4 full streams)
+- **Prefill (8K / 32K / 64K / 128K)**:
+  - Cold: **5,090 / 4,940 / 4,754 / 4,417 tok/s**
+  - Warm prefix-cache replay (8K / 32K / 64K): **109.1k (`0.07s`) / 374.0k (`0.09s`) / 673.0k tok/s (`0.10s`)**
+- **Distribution Fidelity (55,671 tokens)**: Short **1.32908** ? Long 32K **0.61468** ? Overall **0.92529 nats** (`non_finite = 0`)
+- **Long-Context 2-Hop Needles (16K / 32K / 64K / 128K)**: **24/24 (100.0%)**
+- **RigMark Quality**: **9/12** tasks passed
 
 ## Layout
 
 ```
-src/            Rust std sources (serve, generate, scheduler, tokenizer, prefix_cache, adaptive_depth)
-cuda/           CUDA kernels (engine, step_batch, gdn/qsa/gemm/lm_head, loop)
-cuda/vendor/    vendored TensorFold + hand-tuned kernels (see THIRD_PARTY_NOTICES.md)
-tools/          offline golden-generator / harness utilities
-results/        kept *.md reports (logs/jsonl excluded from git)
+src/            Rust std server, batch scheduler, tokenizer, prefix cache, adaptive depth, cascade CLI
+cuda/           CUDA engine, step_batch (QSA Split-K + sparse QSA), multi-slot batch kernels
+cuda/vendor/    Blackwell NVFP4 Dense/HC/MoE (tfk_live.cu), DFlash2 A4, A4 QMM, fused GDN/HC
+scripts/        Production launch script (serve_spark1.sh)
+results/        Benchmark receipts (sparkmodelbench-v5/)
+tools/          Offline verification & golden utilities
 ```
-
-## Measured (Sprint 3B, Spark1)
-
-- Fidelity: short 1.3269 / long_32k 0.6183 nats, `non_finite = 0` (deadband 0.015 vs 3A anchors)
-- Needles: 24/24 (16K / 32K / 65K / 131K)
-- Prefill cold: 8K ≈ 4,382 · 32K ≈ 4,252 · 65K ≈ 4,110 · 131K ≈ 3,845 tok/s
-- C4 (Low): median wall 29.91 s (3A baseline 32.03 s)

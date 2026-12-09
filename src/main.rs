@@ -3,6 +3,7 @@ use std::fs;
 use std::path::Path;
 
 mod adaptive_depth;
+mod cascade;
 mod generate;
 mod prefix_cache;
 mod ngram_draft;
@@ -118,6 +119,7 @@ impl<'a> Parser<'a> {
                     b'\\' => out.push('\\'),
                     b'/' => out.push('/'),
                     b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000c}'),
                     b'n' => out.push('\n'),
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
@@ -125,6 +127,22 @@ impl<'a> Parser<'a> {
                         let hex = std::str::from_utf8(&self.s[self.i..self.i + 4]).unwrap();
                         let cp = u32::from_str_radix(hex, 16).unwrap();
                         self.i += 4;
+                        if (0xD800..=0xDBFF).contains(&cp)
+                            && self.i + 6 <= self.s.len()
+                            && self.s[self.i] == b'\\'
+                            && self.s[self.i + 1] == b'u'
+                        {
+                            if let Ok(hex2) = std::str::from_utf8(&self.s[self.i + 2..self.i + 6]) {
+                                if let Ok(cp2) = u32::from_str_radix(hex2, 16) {
+                                    if (0xDC00..=0xDFFF).contains(&cp2) {
+                                        self.i += 6;
+                                        let combined = 0x10000 + ((cp - 0xD800) << 10) + (cp2 - 0xDC00);
+                                        out.push(char::from_u32(combined).unwrap_or('\u{fffd}'));
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
                     }
                     _ => panic!("unknown escape {:?}", e as char),
@@ -788,6 +806,7 @@ fn main() {
         }
         "generate" => generate::run(&args),
         "serve" => generate::serve(&args),
+        "cascade" => cascade::run_cli(&args),
         "dump-stem" => generate::dump_stem(&args),
         _ => {
             eprintln!("unknown subcommand: {}", args[1]);

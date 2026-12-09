@@ -76,11 +76,11 @@ impl ThinkSplitter {
         if self.finished { return Delta::empty(); }
         self.finished = true;
         if self.phase == Phase::Hold {
-            let content = std::mem::take(&mut self.pending);
-            self.pending_tokens = 0;
-            self.content.push_str(&content);
+            let reasoning = std::mem::take(&mut self.pending);
+            self.reasoning_tokens += std::mem::take(&mut self.pending_tokens);
+            self.reasoning.push_str(&reasoning);
             self.phase = Phase::Done;
-            Delta { reasoning: String::new(), content }
+            Delta { reasoning, content: String::new() }
         } else {
             self.phase = Phase::Done;
             Delta::empty()
@@ -659,6 +659,144 @@ pub fn chat_delta_json(model: &str, reasoning: &str, content: &str) -> String {
     )
 }
 
+pub fn chat_tool_call_delta_json(model: &str, index: usize, tc: &ParsedToolCall) -> String {
+    format!(
+        "{{\"id\":\"chatcmpl-qwen4\",\"object\":\"chat.completion.chunk\",\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{index},\"id\":\"call_{index}\",\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}]}},\"finish_reason\":null}}]}}",
+        json_escape(model), json_escape(&tc.name), json_escape(&tc.arguments_json)
+    )
+}
+
+pub struct StreamToolParser {
+    buf: String,
+    in_tool: bool,
+    emitted: usize,
+}
+
+impl StreamToolParser {
+    pub fn new() -> Self {
+        Self { buf: String::new(), in_tool: false, emitted: 0 }
+    }
+
+    pub fn emitted_count(&self) -> usize {
+        self.emitted
+    }
+
+    pub fn push(
+        &mut self,
+        content: &str,
+        param_types: &HashMap<(String, String), String>,
+    ) -> (String, Vec<(usize, ParsedToolCall)>) {
+        let mut out_content = String::new();
+        let mut out_calls = Vec::new();
+        if content.is_empty() {
+            return (out_content, out_calls);
+        }
+        self.buf.push_str(content);
+        const OPEN: &str = "<tool_call>";
+        const CLOSE: &str = "</tool_call>";
+        loop {
+            if !self.in_tool {
+                if let Some(pos) = self.buf.find(OPEN) {
+                    if pos > 0 {
+                        out_content.push_str(&self.buf[..pos]);
+                        self.buf.drain(..pos);
+                    }
+                    self.in_tool = true;
+                    continue;
+                }
+                let max_keep = (OPEN.len() - 1).min(self.buf.len());
+                let mut keep = 0usize;
+                for len in (1..=max_keep).rev() {
+                    let start = self.buf.len() - len;
+                    if self.buf.is_char_boundary(start) && OPEN.starts_with(&self.buf[start..]) {
+                        keep = len;
+                        break;
+                    }
+                }
+                let flush_len = self.buf.len() - keep;
+                if flush_len > 0 {
+                    out_content.push_str(&self.buf[..flush_len]);
+                    self.buf.drain(..flush_len);
+                }
+                break;
+            } else {
+                if let Some(end_rel) = self.buf.find(CLOSE) {
+                    let block_end = end_rel + CLOSE.len();
+                    let block = self.buf[..block_end].to_string();
+                    self.buf.drain(..block_end);
+                    self.in_tool = false;
+                    let (vis, calls) = parse_tool_calls(&block, param_types);
+                    if !calls.is_empty() {
+                        for tc in calls {
+                            let idx = self.emitted;
+                            self.emitted += 1;
+                            out_calls.push((idx, tc));
+                        }
+                    } else if !vis.is_empty() {
+                        out_content.push_str(&vis);
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        (out_content, out_calls)
+    }
+
+    pub fn finish(
+        &mut self,
+        param_types: &HashMap<(String, String), String>,
+    ) -> (String, Vec<(usize, ParsedToolCall)>) {
+        if self.buf.is_empty() {
+            return (String::new(), Vec::new());
+        }
+        let rem = std::mem::take(&mut self.buf);
+        if self.in_tool {
+            self.in_tool = false;
+            let (vis, calls) = parse_tool_calls(&rem, param_types);
+            if !calls.is_empty() {
+                let mut out_calls = Vec::with_capacity(calls.len());
+                for tc in calls {
+                    let idx = self.emitted;
+                    self.emitted += 1;
+                    out_calls.push((idx, tc));
+                }
+                return (vis, out_calls);
+            }
+            return (rem, Vec::new());
+        }
+        (rem, Vec::new())
+    }
+}
+
+/// Conservative degenerate repetition-loop detector for generated token IDs.
+/// Triggers only if the tail contains >= max(8 * period, 96) tokens repeating
+/// an exact cycle of length `period` in 1..=32.
+pub fn detect_repetition_loop(ids: &[i64]) -> bool {
+    let n = ids.len();
+    if n < 96 {
+        return false;
+    }
+    for period in 1..=32usize {
+        let min_span = (period * 8).max(96);
+        if n < min_span {
+            continue;
+        }
+        let start = n - min_span;
+        let mut matched = true;
+        for i in (start + period)..n {
+            if ids[i] != ids[i - period] {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn chat_finish_json(
     model: &str, ids: &[i64], prompt_tokens: usize, completion_tokens: usize, reasoning_tokens: usize, finish: &str,
     prefill_s: f64, tok_s: f64, tokens_per_round: f64, accepted: u32, drafted: u32, rounds: u32,
@@ -768,5 +906,72 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "multiply_numbers");
         assert_eq!(calls[0].arguments_json, "{\"a\":17}");
+    }
+
+    #[test]
+    fn think_splitter_unclosed_think_stays_in_reasoning() {
+        let mut sp = ThinkSplitter::new();
+        sp.push_token(1, "Let me think step by step...");
+        sp.push_token(2, " still working");
+        let end = sp.finish();
+        assert_eq!(sp.content(), "");
+        assert_eq!(sp.reasoning(), "Let me think step by step... still working");
+        assert_eq!(sp.reasoning_tokens(), 2);
+        assert_eq!(end.content, "");
+        assert_eq!(end.reasoning, "Let me think step by step... still working");
+
+        let mut sp2 = ThinkSplitter::new_content();
+        sp2.push_token(1, "Direct answer");
+        sp2.finish();
+        assert_eq!(sp2.content(), "Direct answer");
+        assert_eq!(sp2.reasoning(), "");
+    }
+
+    #[test]
+    fn stream_tool_parser_splits_content_and_tool_calls() {
+        let mut types = HashMap::new();
+        types.insert(("read_file".into(), "limit".into()), "integer".into());
+        let mut tp = StreamToolParser::new();
+        let chunks = [
+            "Hello ",
+            "<to",
+            "ol_call>\n<function=read_file>\n<parameter=path>\na.rs\n</parameter>\n<parameter=limit>\n10\n</parameter>\n</function>\n</tool_call>",
+            "<tool_call>{\"name\":\"ping\",\"arguments\":{\"ok\":true}}</tool_call>",
+        ];
+        let mut vis = String::new();
+        let mut calls = Vec::new();
+        for c in chunks {
+            let (v, cs) = tp.push(c, &types);
+            vis.push_str(&v);
+            calls.extend(cs);
+        }
+        let (v, cs) = tp.finish(&types);
+        vis.push_str(&v);
+        calls.extend(cs);
+        assert_eq!(vis, "Hello ");
+        assert_eq!(tp.emitted_count(), 2);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, 0);
+        assert_eq!(calls[0].1.name, "read_file");
+        assert_eq!(calls[1].0, 1);
+        assert_eq!(calls[1].1.name, "ping");
+        let sse = chat_tool_call_delta_json("qwen4", calls[0].0, &calls[0].1);
+        let j = crate::parse_json(&sse);
+        let tc0 = &j.get("choices").unwrap().arr().unwrap()[0]
+            .get("delta").unwrap().get("tool_calls").unwrap().arr().unwrap()[0];
+        assert_eq!(tc0.get("id").and_then(|v| v.str()), Some("call_0"));
+    }
+
+    #[test]
+    fn repetition_loop_detector_catches_cycles_without_false_positives() {
+        let normal: Vec<i64> = (0..300).collect();
+        assert!(!detect_repetition_loop(&normal));
+        let single = vec![42i64; 96];
+        assert!(detect_repetition_loop(&single));
+        let mut cycle = vec![1, 2, 3];
+        for _ in 0..8 {
+            cycle.extend_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
+        }
+        assert!(detect_repetition_loop(&cycle));
     }
 }

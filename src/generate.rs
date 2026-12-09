@@ -55,7 +55,9 @@ extern "C" {
     fn qwen4_persist_reset(p: *mut Persist);
     fn qwen4_persist_token(p: *mut Persist, embed: *const f32, ple: *const f32, position: i32, token_out: *mut i32, stage_ms: *mut f32);
     fn qwen4_persist_step_batch(p: *mut Persist, embeds: *const f32, ples: *const f32, pos_start: i32, m: i32, token_out: *mut i32, stage_ms: *mut f32, do_lm: i32);
+    fn qwen4_persist_step_batch_gpu(p: *mut Persist, tok_ids: *const i32, prev0: i32, prev1: i32, pos_start: i32, m: i32, token_out: *mut i32, stage_ms: *mut f32, do_lm: i32);
     fn qwen4_persist_step_batch_echo(p: *mut Persist, embeds: *const f32, ples: *const f32, pos_start: i32, m: i32, targets: *const i32, logprobs_out: *mut f32, n_targets: i32, token_out: *mut i32, stage_ms: *mut f32);
+    fn qwen4_persist_step_batch_echo_gpu(p: *mut Persist, tok_ids: *const i32, prev0: i32, prev1: i32, pos_start: i32, m: i32, targets: *const i32, logprobs_out: *mut f32, n_targets: i32, token_out: *mut i32, stage_ms: *mut f32);
     fn qwen4_persist_init_slots(p: *mut Persist, max_batch: i32, slot_max_seq: i32);
     fn qwen4_persist_bind_slot(p: *mut Persist, slot: i32);
     fn qwen4_persist_init_loop(p: *mut Persist, depth: i32, cd_omega: f32, cd_ref: i32, loop_zero: i32);
@@ -94,6 +96,7 @@ extern "C" {
     fn qwen4_set_cuda_graph(on: i32);
     fn qwen4_graph_reset();
     fn qwen4_set_profile(on: i32);
+    fn qwen4_set_layer_experts(li: i32, n: i32);
     fn qwen4_keep_multi(p: *mut Persist, index: i32);
     fn qwen4_copy_multi(p: *mut Persist, host: *mut f32);
     fn qwen4_copy_multi_n(p: *mut Persist, host: *mut f32, n: i32);
@@ -165,7 +168,15 @@ extern "C" {
         tokens_out: *mut i32, top_ids_out: *mut i32, top_vals_out: *mut f32,
     ) -> i32;
     fn dfa4_set_span(v: i32) -> i32;
+    fn brane_dump_expert_profile(path: *const std::os::raw::c_char) -> i32;
     fn dfa4_set_layer_a4(v: i32) -> i32;
+    fn dfa4_set_layer_fp8(v: i32) -> i32;
+    fn qwen4_ngram_batch_verify(
+        p: *mut Persist, slot_ids: *const i32, pos_arr: *const i32,
+        anchor_ids: *const i32, draft_ids: *const i32, prev2_pairs: *const i32,
+        b: i32, k_step: i32, verify_toks_out: *mut i32,
+        logits_out: *mut f32, top_ids_out: *mut i32, top_vals_out: *mut f32, want_logits: i32,
+    ) -> i32;
     fn qwen4_prefix_bytes(p: *mut Persist, pos: i32) -> usize;
     fn qwen4_prefix_save(p: *mut Persist, pos: i32, host: *mut u8, cap: usize) -> i32;
     fn qwen4_prefix_load(p: *mut Persist, pos: i32, host: *const u8, n: usize) -> i32;
@@ -640,6 +651,31 @@ fn load_engine(model: &Path, map: &HashMap<String, Loc>, fp8_mode: bool, lora: O
     let mut open = HashMap::new();
     let mut merged_count = 0usize;
     let qsa = [3usize, 7, 11, 15, 19, 23, 27, 31, 35, 39];
+    let compact_masks: Option<Vec<Vec<usize>>> = std::env::var("BRANE_COMPACT_MASK").ok().and_then(|mp| {
+        if mp.is_empty() { return None; }
+        let txt = std::fs::read_to_string(&mp).unwrap_or_else(|e| panic!("BRANE_COMPACT_MASK {mp}: {e}"));
+        let mut out = Vec::with_capacity(40);
+        for line in txt.lines() {
+            let tr = line.trim();
+            if tr.is_empty() { continue; }
+            let kept: Vec<usize> = if tr.contains(',') {
+                tr.split(',').filter_map(|s| s.trim().parse::<usize>().ok()).collect()
+            } else {
+                tr.chars().filter(|c| *c == '0' || *c == '1').enumerate()
+                    .filter_map(|(idx, c)| if c == '1' { Some(idx) } else { None }).collect()
+            };
+            if !kept.is_empty() { out.push(kept); }
+        }
+        assert_eq!(out.len(), 40, "BRANE_COMPACT_MASK must have 40 rows");
+        let tot_e: usize = out.iter().map(|r| r.len()).sum();
+        let min_e = out.iter().map(|r| r.len()).min().unwrap_or(256);
+        let max_e = out.iter().map(|r| r.len()).max().unwrap_or(256);
+        for (li, row) in out.iter().enumerate() {
+            unsafe { qwen4_set_layer_experts(li as i32, row.len() as i32); }
+        }
+        eprintln!("BRANE_COMPACT_MASK active: {tot_e}/10240 experts (avg {:.1}/256, min={min_e}, max={max_e})", tot_e as f64 / 40.0);
+        Some(out)
+    });
     for layer in 0..40usize {
         let is_qsa = qsa.contains(&layer);
         let has_ple = layer == 1;
@@ -654,7 +690,21 @@ fn load_engine(model: &Path, map: &HashMap<String, Loc>, fp8_mode: bool, lora: O
         upload_mat(p, map, &mut open, &format!("{lp}mlp_hyper_connection.input_mix_weight_down.weight"), layer as i32, 3, 256, 8192, fp8_mode, lora, &mut merged_count);
         upload_mat(p, map, &mut open, &format!("{lp}mlp_hyper_connection.input_mix_weight_up.weight"), layer as i32, 4, 8192, 256, fp8_mode, lora, &mut merged_count);
         upload_mat(p, map, &mut open, &format!("{lp}mlp_hyper_connection.block_inject_weight.weight"), layer as i32, 5, 4, 8192, fp8_mode, lora, &mut merged_count);
-        upload_mat(p, map, &mut open, &format!("{lp}mlp.gate.weight"), layer as i32, 6, 256, 2048, fp8_mode, lora, &mut merged_count);
+        if let Some(ref cm) = compact_masks {
+            let kept = &cm[layer];
+            let rloc = must(map, &format!("{lp}mlp.gate.weight"));
+            let rraw = read_bytes(&mut open, rloc);
+            let row_bytes = rraw.len() / 256;
+            let mut sliced = Vec::with_capacity(kept.len() * row_bytes);
+            for &orig_e in kept {
+                sliced.extend_from_slice(&rraw[orig_e * row_bytes..(orig_e + 1) * row_bytes]);
+            }
+            unsafe {
+                qwen4_persist_upload_mat(p, layer as i32, 6, sliced.as_ptr(), std::ptr::null(), kept.len() as i32, 2048, 0);
+            }
+        } else {
+            upload_mat(p, map, &mut open, &format!("{lp}mlp.gate.weight"), layer as i32, 6, 256, 2048, fp8_mode, lora, &mut merged_count);
+        }
         upload_mat(p, map, &mut open, &format!("{lp}mlp.shared_expert.gate_proj.weight"), layer as i32, 7, 512, 2048, fp8_mode, lora, &mut merged_count);
         upload_mat(p, map, &mut open, &format!("{lp}mlp.shared_expert.up_proj.weight"), layer as i32, 8, 512, 2048, fp8_mode, lora, &mut merged_count);
         upload_mat(p, map, &mut open, &format!("{lp}mlp.shared_expert.down_proj.weight"), layer as i32, 9, 2048, 512, fp8_mode, lora, &mut merged_count);
@@ -682,7 +732,11 @@ fn load_engine(model: &Path, map: &HashMap<String, Loc>, fp8_mode: bool, lora: O
             upload_f32(p, map, &mut open, &format!("{a}conv1d.weight"), layer as i32, 5, 8192 * 4);
             upload_f32(p, map, &mut open, &format!("{a}norm.weight"), layer as i32, 6, 128);
         }
-        for e in 0..256usize {
+        let exp_list: Vec<usize> = match &compact_masks {
+            Some(cm) => cm[layer].clone(),
+            None => (0..256usize).collect(),
+        };
+        for (compact_idx, &e) in exp_list.iter().enumerate() {
             let b = format!("{lp}mlp.experts.{e}.");
             let gp = read_bytes(&mut open, must(map, &format!("{b}gate_proj.weight")));
             let gs = read_bytes(&mut open, must(map, &format!("{b}gate_proj.weight_scale")));
@@ -697,9 +751,9 @@ fn load_engine(model: &Path, map: &HashMap<String, Loc>, fp8_mode: bool, lora: O
                 panic!("expert {layer}/{e} sizes gp {} gs {} up {} us {} dp {} ds {}", gp.len(), gs.len(), up.len(), us.len(), dp.len(), ds.len());
             }
             unsafe {
-                qwen4_persist_upload_expert(p, layer as i32, e as i32, gp.as_ptr(), gs.as_ptr(), gts, up.as_ptr(), us.as_ptr(), uts, dp.as_ptr(), ds.as_ptr(), dts);
+                qwen4_persist_upload_expert(p, layer as i32, compact_idx as i32, gp.as_ptr(), gs.as_ptr(), gts, up.as_ptr(), us.as_ptr(), uts, dp.as_ptr(), ds.as_ptr(), dts);
             }
-            if e % 64 == 0 { eprintln!("  experts {e}/256"); }
+            if compact_idx % 64 == 0 { eprintln!("  experts {compact_idx}/{}", exp_list.len()); }
         }
     }
     eprintln!("load final + lm_head + ple proj");
@@ -957,9 +1011,17 @@ fn load_suite(path: &Path) -> Vec<Prompt> {
 fn chunk_limit() -> usize {
     let base = PREFILL_CHUNK.load(std::sync::atomic::Ordering::Relaxed);
     match std::env::var("QWEN4_CHUNK") {
-        Ok(s) => s.parse::<usize>().unwrap_or(base).clamp(1, 4096),
-        Err(_) => base.clamp(1, 4096),
+        Ok(s) => s.parse::<usize>().unwrap_or(base).clamp(1, 8192),
+        Err(_) => base.clamp(1, 8192),
     }
+}
+
+static DECODE_PREFILL_CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+fn decode_prefill_cap_env() -> usize {
+    *DECODE_PREFILL_CAP.get_or_init(|| {
+        std::env::var("QWEN4_DECODE_PREFILL_CHUNK")
+            .ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(2048)
+    })
 }
 
 static DECODE_ROUNDS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -979,19 +1041,70 @@ fn ema_beta_env() -> f64 {
 static DF_FORCE_K: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
 fn df_force_k_env() -> Option<usize> {
     *DF_FORCE_K.get_or_init(|| {
-        std::env::var("QWEN4_DF_FORCE_K").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| (4..=8).contains(&v))
+        std::env::var("QWEN4_DF_FORCE_K").ok().and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v >= 4 && v <= draft_cap() + 1)
     })
 }
 
 static ADAPT_COSTS: std::sync::OnceLock<(f64, f64, f64)> = std::sync::OnceLock::new();
+
+static BRANE_HYBRID_SPEC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+fn brane_hybrid_spec_on() -> bool {
+    *BRANE_HYBRID_SPEC.get_or_init(|| {
+        std::env::var("BRANE_HYBRID_SPEC").map(|v| v != "0").unwrap_or(true)
+    })
+}
+
+/// Bounded reverse suffix n-gram lookup over recent seq window for lossless DFlash2 skip.
+fn brane_ngram_propose(seq: &[i64], k: usize) -> Option<Vec<i32>> {
+    let n = seq.len();
+    if n < 8 || k == 0 { return None; }
+    // Require exact 4-token suffix match for high precision on code/JSON/doc edits
+    let pat = &seq[n - 4..n];
+    // Cap scan window to last 16384 tokens so latency stays O(1) even at 131K context
+    let floor = n.saturating_sub(16384);
+    let mut i = n - 5;
+    loop {
+        if seq[i] == pat[0] && seq[i + 1] == pat[1] && seq[i + 2] == pat[2] && seq[i + 3] == pat[3] {
+            let start = i + 4;
+            if start + k <= n {
+                let mut out = Vec::with_capacity(k);
+                for j in 0..k { out.push(seq[start + j] as i32); }
+                return Some(out);
+            }
+        }
+        if i <= floor { break; }
+        i -= 1;
+    }
+    None
+}
+
 fn adaptive_k_costs() -> (f64, f64, f64) {
     *ADAPT_COSTS.get_or_init(|| {
         let f = |k: &str, d: f64| {
             std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok()).filter(|&v| v >= 0.0).unwrap_or(d)
         };
-        (f("QWEN4_ADAPT_V1", 18.0), f("QWEN4_ADAPT_VROW", 2.2), f("QWEN4_ADAPT_DRAFT", 8.8))
+        (f("QWEN4_ADAPT_V1", 19.0), f("QWEN4_ADAPT_VROW", 1.15), f("QWEN4_ADAPT_DRAFT", 2.75))
     })
 }
+
+/// Env-gated maximum draft depth: QWEN4_MAX_DRAFT_K ∈ 3..=15, default 7.
+/// NOTE: the shipped DFlash2 draft (RadixArk/Qwen4-35B-A3B-Dflash2, config.json
+/// `block_size: 8`, <|MASK|> token 248077) can only produce 7 draft tokens; a
+/// value > 7 therefore cannot produce valid drafts and is only usable after a
+/// retrained 16-token-block draft model is dropped in. See AUDIT.md.
+static MAX_DRAFT_K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+fn max_draft_k_env() -> usize {
+    *MAX_DRAFT_K.get_or_init(|| {
+        std::env::var("QWEN4_MAX_DRAFT_K").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| (3..=15).contains(&v))
+            .unwrap_or(7usize)
+    })
+}
+fn draft_cap() -> usize {
+    // Shipped draft produces at most 7 draft tokens (BLOCK=8, BLOCK-1 verify... see AUDIT.md).
+    max_draft_k_env().min(7)
+}
+fn k_step_max() -> usize { draft_cap() + 1 }
 
 fn adaptive_k(p: f64) -> usize {
     let costs = adaptive_k_costs();
@@ -1002,22 +1115,38 @@ fn adaptive_k(p: f64) -> usize {
         draft_per_k_ms: 0.0,
         accept_p: p,
     };
-    crate::adaptive_depth::choose(&c).k_draft.clamp(3, 7) as usize
+    crate::adaptive_depth::choose_max(&c, draft_cap() as i32).k_draft.clamp(3, draft_cap() as i32) as usize
 }
 
 fn adaptive_k_discrete(p: f64) -> usize {
-    let k = adaptive_k(p).clamp(3, 7);
-    if k < 4 { 3 } else if k < 6 { 5 } else { 7 }
+    let cap = draft_cap();
+    let k = adaptive_k(p).clamp(3, cap);
+    let grid: &[usize] = if cap > 7 { &[3, 5, 7, 11, 15] } else { &[3, 5, 7] };
+    grid.iter().copied().find(|&g| g >= k).map(|g| g.min(cap)).unwrap_or(3)
 }
+
+static GPU_TABLES_READY: AtomicBool = AtomicBool::new(false);
 
 fn step_chunk(
     p: *mut Persist, map: &HashMap<String, Loc>, open: &mut HashMap<String, File>, meta: &PleMeta,
     seq: &[i64], pos: usize, m: usize, do_lm: i32,
     embeds: &mut Vec<f32>, ples: &mut Vec<f32>,
 ) -> (Vec<i32>, [f32; 6]) {
-    fill_embeds_ples(map, open, meta, seq, pos, m, embeds, ples);
     let mut out = vec![0i32; m];
     let mut st = [0f32; 6];
+    if GPU_TABLES_READY.load(Ordering::Relaxed) {
+        let prev = prev_of(seq, pos);
+        let toks: Vec<i32> = seq[pos..pos + m].iter().map(|&x| x as i32).collect();
+        unsafe {
+            let tok_ptr = if do_lm == 0 { std::ptr::null_mut() } else { out.as_mut_ptr() };
+            qwen4_persist_step_batch_gpu(
+                p, toks.as_ptr(), prev[0] as i32, prev[1] as i32,
+                pos as i32, m as i32, tok_ptr, st.as_mut_ptr(), do_lm,
+            );
+        }
+        return (out, st);
+    }
+    fill_embeds_ples(map, open, meta, seq, pos, m, embeds, ples);
     unsafe {
         // With do_lm == 0 the argmax is never computed (btok is memset to zero),
         // so no D2H token copy is needed; passing a null token_out lets the CUDA
@@ -1033,10 +1162,23 @@ fn step_chunk_echo(
     seq: &[i64], pos: usize, m: usize, targets: &[i32], logprobs_out: &mut [f32],
     embeds: &mut Vec<f32>, ples: &mut Vec<f32>,
 ) -> (Vec<i32>, [f32; 6]) {
-    fill_embeds_ples(map, open, meta, seq, pos, m, embeds, ples);
     let mut out = vec![0i32; m];
     let mut st = [0f32; 6];
     debug_assert!(targets.len() == logprobs_out.len());
+    if GPU_TABLES_READY.load(Ordering::Relaxed) {
+        let prev = prev_of(seq, pos);
+        let toks: Vec<i32> = seq[pos..pos + m].iter().map(|&x| x as i32).collect();
+        unsafe {
+            qwen4_persist_step_batch_echo_gpu(
+                p, toks.as_ptr(), prev[0] as i32, prev[1] as i32,
+                pos as i32, m as i32,
+                targets.as_ptr(), logprobs_out.as_mut_ptr(), targets.len() as i32,
+                out.as_mut_ptr(), st.as_mut_ptr(),
+            );
+        }
+        return (out, st);
+    }
+    fill_embeds_ples(map, open, meta, seq, pos, m, embeds, ples);
     unsafe {
         qwen4_persist_step_batch_echo(
             p, embeds.as_ptr(), ples.as_ptr(), pos as i32, m as i32,
@@ -1232,13 +1374,10 @@ fn prefix_restore(p: *mut Persist, prompt: &[i64], kind: i32, req_salt: u64) -> 
 
 fn prefix_store(p: *mut Persist, tokens: &[i64], kind: i32, req_salt: u64) {
     let bytes = prefix_budget();
-    if bytes == 0 || tokens.is_empty() || tokens.len() % 64 != 0 { return; }
+    let max_save_toks: usize = std::env::var("BRANE_PREFIX_MAX_SAVE_TOKENS")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(65536);
+    if bytes == 0 || tokens.len() < 512 || tokens.len() > max_save_toks || tokens.len() % 64 != 0 { return; }
     let t_save = Instant::now();
-    let Some(blob) = prefix_capture(p, tokens.len() as i32, kind) else {
-        eprintln!("PREFIX_SAVE_FAIL tokens {}", tokens.len());
-        return;
-    };
-    let blob_bytes = blob.total_bytes();
     let meta = crate::prefix_cache::SlotMeta {
         pos: tokens.len(),
         idx_k: 0u64,
@@ -1246,27 +1385,44 @@ fn prefix_store(p: *mut Persist, tokens: &[i64], kind: i32, req_salt: u64) {
         multi_keep: 0u64,
         last_token: tokens[tokens.len() - 1],
     };
-    let mut guard = PREFIX.lock().unwrap();
-    let rt = guard.get_or_insert_with(|| PrefixRt {
-        cache: crate::prefix_cache::PrefixCache::new(bytes),
-        blobs: Vec::new(),
-        salts: Vec::new(),
-    });
-    let plan = rt.cache.insert(tokens, meta);
-    if !plan.inserted {
-        eprintln!("PREFIX_SKIP tokens {} blob {}", tokens.len(), blob_bytes);
+    let plan = {
+        let mut guard = PREFIX.lock().unwrap();
+        let rt = guard.get_or_insert_with(|| PrefixRt {
+            cache: crate::prefix_cache::PrefixCache::new(bytes),
+            blobs: Vec::new(),
+            salts: Vec::new(),
+        });
+        let plan = rt.cache.insert(tokens, meta);
+        if !plan.inserted {
+            eprintln!("PREFIX_SKIP tokens {} est_bytes {}", tokens.len(), plan.bytes);
+            return;
+        }
+        // Evict old blobs BEFORE cudaMallocAsync in prefix_capture so the
+        // stream-ordered mempool reuses their VRAM without OS compaction stalls.
+        for id in &plan.evict_slots {
+            if *id < rt.blobs.len() { rt.blobs[*id] = None; }
+            if *id < rt.salts.len() { rt.salts[*id] = 0; }
+        }
+        while rt.blobs.len() <= plan.slot_id { rt.blobs.push(None); }
+        while rt.salts.len() <= plan.slot_id { rt.salts.push(0); }
+        rt.blobs[plan.slot_id] = None;
+        rt.salts[plan.slot_id] = 0;
+        plan
+    };
+    let Some(blob) = prefix_capture(p, tokens.len() as i32, kind) else {
+        eprintln!("PREFIX_SAVE_FAIL tokens {}", tokens.len());
         return;
+    };
+    let blob_bytes = blob.total_bytes();
+    let mut guard = PREFIX.lock().unwrap();
+    if let Some(rt) = guard.as_mut() {
+        while rt.blobs.len() <= plan.slot_id { rt.blobs.push(None); }
+        while rt.salts.len() <= plan.slot_id { rt.salts.push(0); }
+        rt.blobs[plan.slot_id] = Some(blob);
+        rt.salts[plan.slot_id] = req_salt;
     }
-    for id in &plan.evict_slots {
-        if *id < rt.blobs.len() { rt.blobs[*id] = None; }
-        if *id < rt.salts.len() { rt.salts[*id] = 0; }
-    }
-    while rt.blobs.len() <= plan.slot_id { rt.blobs.push(None); }
-    while rt.salts.len() <= plan.slot_id { rt.salts.push(0); }
     let save_ms = t_save.elapsed().as_secs_f64() * 1000.0;
     eprintln!("PREFIX_SAVE tokens {} bytes {} slot {} ms {:.1}", tokens.len(), blob_bytes, plan.slot_id, save_ms);
-    rt.blobs[plan.slot_id] = Some(blob);
-    rt.salts[plan.slot_id] = req_salt;
 }
 
 fn set_mtp_fp8(on: bool) {
@@ -1291,6 +1447,7 @@ fn dflash_mode_id(name: &str) -> i32 {
         "bf16" => 0,
         "a4-head" => 1,
         "a4-all" => 2,
+        "fp8-body" => 3,
         other => panic!("--dflash-mode {other}"),
     }
 }
@@ -1428,11 +1585,14 @@ fn load_dflash_once() {
         if a4 != 0 {
             let rc = unsafe { dfa4_set_span(span) };
             if rc != 0 { panic!("dfa4_set_span {rc}"); }
-            let rc = unsafe { dfa4_set_layer_a4(if a4 >= 2 { 1 } else { 0 }) };
+            let rc = unsafe { dfa4_set_layer_a4(if a4 == 2 { 1 } else { 0 }) };
             if rc != 0 { panic!("dfa4_set_layer_a4 {rc}"); }
+            let rc = unsafe { dfa4_set_layer_fp8(if a4 == 3 { 1 } else { 0 }) };
+            if rc != 0 { panic!("dfa4_set_layer_fp8 {rc}"); }
         }
         eprintln!("DFLASH_MODE a4 {a4} span {span}");
-        let man = std::fs::read_to_string("/home/tt/src/qwen4-rs-mtp/dflash2_manifest.tsv").unwrap();
+        let man_path = std::env::var("BRANE_DFLASH_MANIFEST").unwrap_or_else(|_| "/home/tt/src/qwen4-rs-mtp/dflash2_manifest.tsv".to_string());
+        let man = std::fs::read_to_string(&man_path).unwrap_or_else(|e| panic!("dflash2 manifest {man_path}: {e}"));
         let mut nup = 0;
         for line in man.lines().skip(1) {
             if line.is_empty() { continue; }
@@ -1644,8 +1804,15 @@ fn dflash_drafts(
         eprintln!("df_draft {rc}");
         return Vec::new();
     }
-    let n = k.clamp(3, 7);
+    let n = k.clamp(3, draft_cap());
     tok[..n].to_vec()
+}
+
+static REPEAT_GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+fn repeat_guard_enabled() -> bool {
+    *REPEAT_GUARD.get_or_init(|| {
+        std::env::var("QWEN4_REPEAT_GUARD").map(|v| v != "0").unwrap_or(true)
+    })
 }
 
 fn emit_token(
@@ -1655,6 +1822,8 @@ fn emit_token(
     generated.push(id);
     if on_token(id) { return true; }
     if (!ignore_eos && is_eos(id)) || generated.len() >= max_tokens { return true; }
+    if !ignore_eos && repeat_guard_enabled() && crate::serve::detect_repetition_loop(generated) { return true; }
+    if stops.is_empty() { return false; }
     let text = tok.decode(&generated.iter().map(|&x| x as u32).collect::<Vec<_>>());
     stops.iter().any(|s| !s.is_empty() && text.contains(s))
 }
@@ -1702,7 +1871,7 @@ fn complete_ex(
     let mut round_total = 0f64;
     let chunk = chunk_limit();
     let t0 = Instant::now();
-    let pfx_grid = chunk.min(1024);
+    let pfx_grid = chunk.min(64);
     let mut prefix_cached = if echo_mode { 0u32 } else { prefix_restore(p, prompt, spec.kind, req_salt) as u32 };
     if prefix_cached != 0 && (prefix_cached as usize) % pfx_grid != 0 {
         unsafe { qwen4_persist_reset(p); }
@@ -1812,7 +1981,11 @@ fn complete_ex(
     };
     let mut next = last_outs[last_outs.len() - 1] as i64;
     let mut sampler = crate::serve::Sampler::new(temperature, top_k, top_p, seed);
-    let mut ema = crate::adaptive_depth::EmaAccept::new(0.55, 0.8);
+    let mut ema = crate::adaptive_depth::EmaAccept::new(0.68, 0.8);
+    let hybrid_on = brane_hybrid_spec_on();
+    let mut ngram_cooldown: usize = 0;
+    let mut hybrid_ngram_rounds: usize = 0;
+    let mut hybrid_ngram_acc: usize = 0;
     if temperature > 0.0 {
         let mut logits = vec![0f32; 248320];
         unsafe { qwen4_persist_logits(p, logits.as_mut_ptr(), logits.len() as i32); }
@@ -1853,7 +2026,7 @@ fn complete_ex(
         }
         let wall = Instant::now();
         let pos = seq.len();
-        if pos + 8 >= 262144 {
+        if pos + k_step_max() >= 262144 {
             seq.push(next);
             let tt = Instant::now();
             let (outs, st) = step_chunk(p, map, &mut open, meta, &seq, pos, 1, 1, &mut embeds, &mut ples);
@@ -1878,7 +2051,14 @@ fn complete_ex(
             let drafts = d.propose(7).map(|pr| pr.tokens.iter().map(|&t| t as i32).collect()).unwrap_or_default();
             (drafts, 0)
         } else {
-            (dflash_drafts(p, map, &mut open, next, pos, if spec.adaptive { adaptive_k(ema.p) } else { 7 }), 0)
+            let k_want = if spec.adaptive { adaptive_k(ema.p) } else { draft_cap() };
+            let ng = if hybrid_on && ngram_cooldown == 0 { brane_ngram_propose(&seq, k_want) } else { None };
+            if let Some(ng_drafts) = ng {
+                (ng_drafts, 999)
+            } else {
+                if ngram_cooldown > 0 { ngram_cooldown -= 1; }
+                (dflash_drafts(p, map, &mut open, next, pos, k_want), 0)
+            }
         };
         let draft_ms = td.elapsed().as_secs_f64() * 1000.0;
         if drafts_log.is_empty() { drafts_log = drafts.clone(); }
@@ -1958,9 +2138,17 @@ fn complete_ex(
         al_sum += got;
         drafted_n += drafts.len() as u32;
         accepted_n += got.saturating_sub(1);
+        if cache_before == 999 {
+            hybrid_ngram_rounds += 1;
+            hybrid_ngram_acc += got as usize;
+            if got <= 1 { ngram_cooldown = 2; }
+        }
         if spec.adaptive && spec.kind == 2 { ema.observe(got.saturating_sub(1), drafts.len() as u32); }
         next = pending;
         if halted { break; }
+    }
+    if hybrid_ngram_rounds > 0 {
+        eprintln!("BRANE_HYBRID_SPEC ngram_rounds={}/{} ngram_al={:.2}", hybrid_ngram_rounds, rounds, hybrid_ngram_acc as f64 / hybrid_ngram_rounds as f64);
     }
     let total = t0.elapsed().as_secs_f64();
     Completion { generated, ttft, total, stages, steps, rounds, al_sum, drafted: drafted_n, accepted: accepted_n, drafts: drafts_log, m8, m8n, round_n, round_target, round_draft, round_extend, round_restore, round_total, prefix_cached }
@@ -2572,10 +2760,18 @@ fn handle_client(
     mut sock: TcpStream, engine: *mut Persist, map: &HashMap<String, Loc>, meta: &PleMeta, tok: &Tokenizer, model_name: &str,
     spec: SpecCfg,
 ) {
+    let _ = sock.set_nodelay(true);
     let req = match crate::serve::read_http(&mut sock) {
         Ok(req) => req,
         Err(err) => { crate::serve::write_error(&mut sock, "400 Bad Request", &err); return; }
     };
+    if req.method == "GET" && req.path == "/v1/brane/dump_experts" {
+        let cpath = std::ffi::CString::new("/tmp/brane_experts.csv").unwrap();
+        let rc = unsafe { brane_dump_expert_profile(cpath.as_ptr()) };
+        let payload = format!("{{\"ok\":{},\"rc\":{},\"path\":\"/tmp/brane_experts.csv\"}}", rc == 0, rc);
+        let _ = crate::serve::write_http(&mut sock, "application/json", &payload);
+        return;
+    }
     if req.method == "GET" && req.path == "/v1/models" {
         let payload = format!(
             "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"owned_by\":\"qwen4-rs\"}}]}}",
@@ -2642,6 +2838,7 @@ fn handle_client(
         if crate::serve::write_sse_open(&mut sock).is_err() { return; }
         if chat && crate::serve::write_sse_event(&mut sock, &crate::serve::chat_role_json(model_name)).is_err() { return; }
         let mut split = make_split();
+        let mut tool_parser = crate::serve::StreamToolParser::new();
         let mut utf8_pending = Vec::new();
         let mut failed = false;
         let done = complete_ex(engine, map, meta, &ids, max_tokens, temperature, top_k, top_p, seed, &stops, tok, spec, ignore_eos, req_salt, echo_out.as_mut().map(|o| &mut **o), &mut |id| {
@@ -2649,8 +2846,18 @@ fn handle_client(
             let piece = tok.decode_step(id as u32, &mut utf8_pending);
             if chat {
                 let delta = split.push_token_live(id as u32, &piece);
-                if delta.reasoning.is_empty() && delta.content.is_empty() { return false; }
-                failed = crate::serve::write_sse_event(&mut sock, &crate::serve::chat_delta_json(model_name, &delta.reasoning, &delta.content)).is_err();
+                let (vis_content, calls) = tool_parser.push(&delta.content, &tool_param_types);
+                if !delta.reasoning.is_empty() || !vis_content.is_empty() {
+                    failed = crate::serve::write_sse_event(&mut sock, &crate::serve::chat_delta_json(model_name, &delta.reasoning, &vis_content)).is_err();
+                }
+                if !failed {
+                    for (idx, tc) in calls {
+                        if crate::serve::write_sse_event(&mut sock, &crate::serve::chat_tool_call_delta_json(model_name, idx, &tc)).is_err() {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
             } else {
                 if piece.is_empty() { return false; }
                 failed = crate::serve::write_sse_event(&mut sock, &crate::serve::completion_delta_json(model_name, &piece)).is_err();
@@ -2663,15 +2870,23 @@ fn handle_client(
         let finish = if hit_eos { "stop" } else { "length" };
         if chat {
             let end = split.finish();
-            if !end.reasoning.is_empty() || !end.content.is_empty() {
-                let _ = crate::serve::write_sse_event(&mut sock, &crate::serve::chat_delta_json(model_name, &end.reasoning, &end.content));
+            let (mut vis_end, mut end_calls) = tool_parser.push(&end.content, &tool_param_types);
+            let (vis_rem, rem_calls) = tool_parser.finish(&tool_param_types);
+            vis_end.push_str(&vis_rem);
+            end_calls.extend(rem_calls);
+            if !end.reasoning.is_empty() || !vis_end.is_empty() {
+                let _ = crate::serve::write_sse_event(&mut sock, &crate::serve::chat_delta_json(model_name, &end.reasoning, &vis_end));
             }
+            for (idx, tc) in end_calls {
+                let _ = crate::serve::write_sse_event(&mut sock, &crate::serve::chat_tool_call_delta_json(model_name, idx, &tc));
+            }
+            let eff_finish = if tool_parser.emitted_count() > 0 && finish == "stop" { "tool_calls" } else { finish };
             let decode_s = (done.total - done.ttft).max(0.0);
             let n = done.generated.len();
             let tok_s = if n > 1 { (n - 1) as f64 / decode_s.max(1e-9) } else { 0.0 };
             let tpr = if done.rounds > 0 { done.al_sum as f64 / done.rounds as f64 } else { 0.0 };
             let _ = crate::serve::write_sse_event(&mut sock, &crate::serve::chat_finish_json(
-                model_name, &done.generated, ids.len(), n, split.reasoning_tokens(), finish, done.ttft, tok_s, tpr, done.accepted, done.drafted, done.rounds, done.prefix_cached,
+                model_name, &done.generated, ids.len(), n, split.reasoning_tokens(), eff_finish, done.ttft, tok_s, tpr, done.accepted, done.drafted, done.rounds, done.prefix_cached,
             ));
         } else if !logprobs.is_empty() {
             let _ = crate::serve::write_sse_event(&mut sock, &crate::serve::completion_finish_json_logprobs(model_name, &done.generated, ids.len(), done.generated.len(), finish, done.prefix_cached, &logprobs));
@@ -2724,8 +2939,7 @@ impl Drop for AliveGuard {
 }
 
 struct BatchReq {
-    prompt_text: String,
-    prompt_ids: Option<Vec<i64>>,
+    prompt_ids: Vec<i64>,
     max_tokens: usize,
     temperature: f32,
     top_k: usize,
@@ -2763,6 +2977,7 @@ struct ActiveSlot {
     accepted: u32,
     drafted: u32,
     ema: crate::adaptive_depth::EmaAccept,
+    ngram_cooldown: u8,
     logprobs: Vec<Option<f32>>,
     tx: std::sync::mpsc::SyncSender<SlotMsg>,
 }
@@ -2803,10 +3018,18 @@ fn push_and_check_stop(gen_text: &mut String, piece: &str, stops: &[String], max
 fn serve_client_conn(
     mut sock: TcpStream, model_name: String, tok: Arc<Tokenizer>, q_tx: std::sync::mpsc::Sender<BatchReq>,
 ) {
+    let _ = sock.set_nodelay(true);
     let req = match crate::serve::read_http(&mut sock) {
         Ok(req) => req,
         Err(err) => { crate::serve::write_error(&mut sock, "400 Bad Request", &err); return; }
     };
+    if req.method == "GET" && req.path == "/v1/brane/dump_experts" {
+        let cpath = std::ffi::CString::new("/tmp/brane_experts.csv").unwrap();
+        let rc = unsafe { brane_dump_expert_profile(cpath.as_ptr()) };
+        let payload = format!("{{\"ok\":{},\"rc\":{},\"path\":\"/tmp/brane_experts.csv\"}}", rc == 0, rc);
+        let _ = crate::serve::write_http(&mut sock, "application/json", &payload);
+        return;
+    }
     if req.method == "GET" && req.path == "/v1/models" {
         let payload = format!(
             "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"owned_by\":\"qwen4-rs\"}}]}}",
@@ -2840,10 +3063,16 @@ fn serve_client_conn(
         let (pt, nt) = chat_prompt_text(&body);
         ((pt, None), nt)
     };
-    if prompt_ids.as_ref().map(|v| v.is_empty()).unwrap_or_else(|| prompt_text.is_empty()) {
-        crate::serve::write_error(&mut sock, "400 Bad Request", "empty prompt");
-        return;
-    }
+    let prompt_ids = match prompt_ids {
+        Some(v) if !v.is_empty() => v,
+        Some(_) => { crate::serve::write_error(&mut sock, "400 Bad Request", "empty prompt"); return; }
+        None if prompt_text.is_empty() => { crate::serve::write_error(&mut sock, "400 Bad Request", "empty prompt"); return; }
+        None => match tok.encode(&prompt_text) {
+            Ok(v) if !v.is_empty() => v.into_iter().map(|x| x as i64).collect::<Vec<_>>(),
+            Ok(_) => { crate::serve::write_error(&mut sock, "400 Bad Request", "empty prompt"); return; }
+            Err(e) => { crate::serve::write_error(&mut sock, "400 Bad Request", &e); return; }
+        },
+    };
     let tool_param_types = if chat { tool_param_types_of(&body) } else { HashMap::new() };
     let ignore_eos = json_bool(body.get("ignore_eos"));
     let cache_salt = body.get("cache_salt").and_then(|v| v.str()).map(|s| s.to_string());
@@ -2860,7 +3089,7 @@ fn serve_client_conn(
     let _alive_guard = AliveGuard(alive.clone());
     let (ev_tx, ev_rx) = std::sync::mpsc::sync_channel::<SlotMsg>(4096);
     if q_tx.send(BatchReq {
-        prompt_text, prompt_ids, max_tokens, temperature, top_k, top_p, seed, stops, ignore_eos, cache_salt,
+        prompt_ids, max_tokens, temperature, top_k, top_p, seed, stops, ignore_eos, cache_salt,
         echo, logprobs_count, alive, tx: ev_tx,
     }).is_err() {
         crate::serve::write_error(&mut sock, "503 Service Unavailable", "scheduler stopped");
@@ -2873,6 +3102,7 @@ fn serve_client_conn(
     };
     if stream {
         let mut opened = false;
+        let mut tool_parser = crate::serve::StreamToolParser::new();
         while let Ok(ev) = ev_rx.recv() {
             match ev {
                 SlotMsg::Err(msg) => {
@@ -2887,8 +3117,14 @@ fn serve_client_conn(
                     }
                     if chat {
                         let delta = split.push_token_live(id, &piece);
-                        if !delta.reasoning.is_empty() || !delta.content.is_empty() {
-                            if crate::serve::write_sse_event(&mut sock, &crate::serve::chat_delta_json(&model_name, &delta.reasoning, &delta.content)).is_err() {
+                        let (vis_content, calls) = tool_parser.push(&delta.content, &tool_param_types);
+                        if !delta.reasoning.is_empty() || !vis_content.is_empty() {
+                            if crate::serve::write_sse_event(&mut sock, &crate::serve::chat_delta_json(&model_name, &delta.reasoning, &vis_content)).is_err() {
+                                return;
+                            }
+                        }
+                        for (idx, tc) in calls {
+                            if crate::serve::write_sse_event(&mut sock, &crate::serve::chat_tool_call_delta_json(&model_name, idx, &tc)).is_err() {
                                 return;
                             }
                         }
@@ -2905,17 +3141,27 @@ fn serve_client_conn(
                     }
                     if chat {
                         let end = split.finish();
-                        if !end.reasoning.is_empty() || !end.content.is_empty() {
-                            if crate::serve::write_sse_event(&mut sock, &crate::serve::chat_delta_json(&model_name, &end.reasoning, &end.content)).is_err() {
+                        let (mut vis_end, mut end_calls) = tool_parser.push(&end.content, &tool_param_types);
+                        let (vis_rem, rem_calls) = tool_parser.finish(&tool_param_types);
+                        vis_end.push_str(&vis_rem);
+                        end_calls.extend(rem_calls);
+                        if !end.reasoning.is_empty() || !vis_end.is_empty() {
+                            if crate::serve::write_sse_event(&mut sock, &crate::serve::chat_delta_json(&model_name, &end.reasoning, &vis_end)).is_err() {
                                 return;
                             }
                         }
+                        for (idx, tc) in end_calls {
+                            if crate::serve::write_sse_event(&mut sock, &crate::serve::chat_tool_call_delta_json(&model_name, idx, &tc)).is_err() {
+                                return;
+                            }
+                        }
+                        let eff_finish = if tool_parser.emitted_count() > 0 && finish == "stop" { "tool_calls" } else { finish.as_str() };
                         let decode_s = (total - ttft).max(0.0);
                         let n = ids.len();
                         let tok_s = if n > 1 { (n - 1) as f64 / decode_s.max(1e-9) } else { 0.0 };
                         let tpr = if rounds > 0 { al_sum as f64 / rounds as f64 } else { 0.0 };
                         let _ = crate::serve::write_sse_event(&mut sock, &crate::serve::chat_finish_json(
-                            &model_name, &ids, prompt_tokens, n, split.reasoning_tokens(), &finish, ttft, tok_s, tpr, accepted, drafted, rounds, prefix_cached,
+                            &model_name, &ids, prompt_tokens, n, split.reasoning_tokens(), eff_finish, ttft, tok_s, tpr, accepted, drafted, rounds, prefix_cached,
                         ));
                     } else if !logprobs.is_empty() {
                         let _ = crate::serve::write_sse_event(&mut sock, &crate::serve::completion_finish_json_logprobs(&model_name, &ids, prompt_tokens, ids.len(), &finish, prefix_cached, &logprobs));
@@ -3029,12 +3275,21 @@ fn try_install_gpu_tables(
     if vrc != 0 {
         panic!("qwen4_verify_gpu_tables mismatch rc={vrc}");
     }
+    if std::env::var("QWEN4_PLE_GPU").ok().as_deref() == Some("1") {
+        if let Some(ref maps) = *RAM.lock().unwrap() {
+            for m in maps.values() {
+                unsafe { madvise(m.ptr, m.len, 4); } // MADV_DONTNEED: release clean file cache
+            }
+        }
+    }
+    GPU_TABLES_READY.store(true, Ordering::Relaxed);
     true
 }
 
 fn prewarm_round_graphs(engine: *mut Persist, spec: SpecCfg, max_batch: usize, mask: &[f32]) {
     if std::env::var_os("QWEN4_SKIP_ROUND_WARM").is_some() { return; }
     if spec.kind != 2 || spec.dflash_a4 <= 0 || max_batch <= 1 { return; }
+    unsafe { qwen4_set_tap(engine, spec.tap); }
     let n_slots = max_batch.min(8);
     let warm = |Bn: usize, k_step: usize, regime: i32| {
         let pos = if regime == 1 { 2048 } else { 0 };
@@ -3042,7 +3297,7 @@ fn prewarm_round_graphs(engine: *mut Persist, spec: SpecCfg, max_batch: usize, m
         let pos_arr: Vec<i32> = slot_ids.iter().map(|_| pos as i32).collect();
         let anchor_ids: Vec<i32> = slot_ids.iter().map(|_| 248077).collect();
         let prev2_pairs: Vec<i32> = slot_ids.iter().flat_map(|_| [248044, 248077].into_iter()).collect();
-        let mut drafts = vec![0i32; Bn * 7];
+        let mut drafts = vec![0i32; Bn * draft_cap()];
         let mut verify = vec![0i32; Bn * k_step];
         for _ in 0..2 {
             let rc = unsafe {
@@ -3060,11 +3315,35 @@ fn prewarm_round_graphs(engine: *mut Persist, spec: SpecCfg, max_batch: usize, m
         }
         true
     };
-    let ks: &[usize] = if spec.adaptive { &[4usize, 6, 8] } else { &[8] };
+    let ks: &[usize] = if spec.adaptive {
+        if draft_cap() > 7 { &[4usize, 6, 8, 12, 16] } else { &[4usize, 6, 8] }
+    } else { &[8] };
     for Bn in 1..=n_slots {
         for &k in ks {
             for regime in 0..2 {
                 if !warm(Bn, k, regime) { return; }
+            }
+        }
+    }
+    if brane_hybrid_spec_on() {
+        let slot_ids = [0i32];
+        let anchor_ids = [248077i32];
+        let draft_ids = [248077i32; 7];
+        let prev2_pairs = [248044i32, 248077i32];
+        for &k in ks {
+            let mut verify = vec![0i32; k];
+            for regime in 0..2 {
+                let pos_arr = [if regime == 1 { 2048i32 } else { 0i32 }];
+                for _ in 0..2 {
+                    let _ = unsafe {
+                        qwen4_ngram_batch_verify(
+                            engine, slot_ids.as_ptr(), pos_arr.as_ptr(),
+                            anchor_ids.as_ptr(), draft_ids.as_ptr(), prev2_pairs.as_ptr(),
+                            1, k as i32, verify.as_mut_ptr(),
+                            std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0,
+                        )
+                    };
+                }
             }
         }
     }
@@ -3098,13 +3377,24 @@ fn serve_batched(
     let df_kind = if use_dflash_batch { 2i32 } else { 0i32 };
     let mut logits_buf = vec![0f32; max_batch * 248320];
     let mut spec_logits_buf: Vec<f32> = Vec::new();
-    let mut spec_top_ids = vec![0i32; max_batch * 8 * 128];
-    let mut spec_top_vals = vec![0f32; max_batch * 8 * 128];
+    let max_k_step = draft_cap() + 1;
+    let mut spec_top_ids = vec![0i32; max_batch * max_k_step * 128];
+    let mut spec_top_vals = vec![0f32; max_batch * max_k_step * 128];
     let emb_mask = if use_dflash_batch { embed_row(map, &mut open, 248077) } else { Vec::new() };
     let gpu_tables_ok = try_install_gpu_tables(engine, map, &mut open, meta);
     if use_dflash_batch && gpu_tables_ok && max_batch > 1 {
         prewarm_round_graphs(engine, spec, max_batch, &emb_mask);
     }
+    let mut embeds: Vec<f32> = Vec::new();
+    let mut ples: Vec<f32> = Vec::new();
+    let mut active_ids: Vec<i32> = Vec::with_capacity(max_batch);
+    let mut pos_arr: Vec<i32> = Vec::with_capacity(max_batch);
+    let mut anchor_ids: Vec<i32> = Vec::with_capacity(max_batch);
+    let mut prev2_pairs: Vec<i32> = Vec::with_capacity(max_batch * 2);
+    let mut drafts_flat: Vec<i32> = Vec::with_capacity(max_batch * draft_cap());
+    let mut tok_out: Vec<i32> = Vec::with_capacity(max_batch * max_k_step);
+    let mut acc_arr: Vec<i32> = Vec::with_capacity(max_batch);
+    let mut cache_len_arr: Vec<i32> = Vec::with_capacity(max_batch);
 
     loop {
         if slots.iter().all(|s| s.is_none()) && pending.is_empty() {
@@ -3124,17 +3414,9 @@ fn serve_batched(
                 let Some(r) = pending.pop_front() else { break None; };
                 if r.alive.load(Ordering::Relaxed) { break Some(r); }
             };
-            let Some(req) = req else { break; };
-            let ids = if let Some(v) = req.prompt_ids.as_ref() {
-                if v.is_empty() { let _ = req.tx.send(SlotMsg::Err("empty prompt".into())); continue; }
-                v.clone()
-            } else {
-                match tok.encode(&req.prompt_text) {
-                    Ok(v) if !v.is_empty() => v.into_iter().map(|x| x as i64).collect::<Vec<_>>(),
-                    Ok(_) => { let _ = req.tx.send(SlotMsg::Err("empty prompt".into())); continue; }
-                    Err(e) => { let _ = req.tx.send(SlotMsg::Err(e)); continue; }
-                }
-            };
+            let Some(mut req) = req else { break; };
+            let ids = std::mem::take(&mut req.prompt_ids);
+            if ids.is_empty() { let _ = req.tx.send(SlotMsg::Err("empty prompt".into())); continue; }
             let max_seq_s = if s == 0 { 262144usize } else { slot_max_seq };
             if ids.len() >= max_seq_s {
                 let _ = req.tx.send(SlotMsg::Err(format!("prompt {} >= slot_max_seq {}", ids.len(), max_seq_s)));
@@ -3163,7 +3445,7 @@ fn serve_batched(
                 }
             }
             let prompt_len = ids.len();
-            let pfx_grid = chunk.min(1024);
+            let pfx_grid = chunk.min(64);
             let req_salt = salt_hash(req.cache_salt.as_deref());
             let echo = req.echo && req.logprobs_count > 0;
             let mut prefix_cached = if echo {
@@ -3198,12 +3480,9 @@ fn serve_batched(
 
         // Run Shortest-Remaining-First prefill chunks; full solo chunk when no slot is decoding.
         let has_decoding = slots.iter().any(|sl| matches!(sl, Some(SlotState::Decoding(_))));
-        let decode_prefill_cap = std::env::var("QWEN4_DECODE_PREFILL_CHUNK")
-            .ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(2048);
+        let decode_prefill_cap = decode_prefill_cap_env();
         let eff_chunk = if has_decoding { chunk.min(decode_prefill_cap) } else { chunk };
         let mut prefill_tokens_done = 0usize;
-        let mut embeds = Vec::new();
-        let mut ples = Vec::new();
         loop {
             for s in 0..max_batch {
                 if let Some(SlotState::Prefilling(pf)) = &slots[s] {
@@ -3316,7 +3595,8 @@ fn serve_batched(
                                 temperature: pf.req.temperature, sampler, stops: pf.req.stops, ignore_eos: pf.req.ignore_eos, alive: pf.req.alive,
                                 t0: pf.t0, ttft, prefix_cached: pf.prefix_cached,
                                 rounds: 0, al_sum: 0, accepted: 0, drafted: 0,
-                                ema: crate::adaptive_depth::EmaAccept::new(0.55, ema_beta_env()),
+                                ema: crate::adaptive_depth::EmaAccept::new(0.68, ema_beta_env()),
+                                ngram_cooldown: 0,
                                 logprobs: pf.logprobs, tx: pf.req.tx,
                             }));
                         }
@@ -3339,7 +3619,7 @@ fn serve_batched(
                     }
                 }
             }
-            let mut active_ids: Vec<i32> = Vec::with_capacity(max_batch);
+            active_ids.clear();
             for s in 0..max_batch {
                 if matches!(slots[s], Some(SlotState::Decoding(_))) { active_ids.push(s as i32); }
             }
@@ -3353,7 +3633,7 @@ fn serve_batched(
                 });
                 unsafe { qwen4_set_tap(engine, spec.tap); }
                 if can_k8 {
-                    let n_draft = 7usize;
+                    let n_draft = draft_cap();
                     let mut k_draft = if spec.adaptive {
                         let p = if b_cnt > 1 {
                             let sum: f64 = active_ids.iter().map(|&sid| match &slots[sid as usize] {
@@ -3366,19 +3646,22 @@ fn serve_batched(
                             st.ema.p
                         };
                         adaptive_k_discrete(p)
-                    } else { 7 };
+                    } else { draft_cap() };
                     if let Some(fk) = df_force_k_env() {
-                        k_draft = fk.saturating_sub(1);
+                        k_draft = fk.saturating_sub(1).min(draft_cap());
                     }
                     let k_step = k_draft + 1;
                     let m_tot = b_cnt * k_step;
-                    let mut pos_arr = Vec::with_capacity(b_cnt);
-                    let mut drafts_flat = vec![0i32; b_cnt * n_draft];
-                    let mut tok_out = vec![0i32; m_tot];
+                    pos_arr.clear();
+                    drafts_flat.clear();
+                    drafts_flat.resize(b_cnt * n_draft, 0i32);
+                    tok_out.clear();
+                    tok_out.resize(m_tot, 0i32);
                     let mut want_mode = 0i32;
+                    let mut used_ngram = false;
                     if gpu_tables_ok {
-                        let mut anchor_ids = Vec::with_capacity(b_cnt);
-                        let mut prev2_pairs = Vec::with_capacity(b_cnt * 2);
+                        anchor_ids.clear();
+                        prev2_pairs.clear();
                         let mut any_sample = false;
                         let mut all_topk128 = true;
                         for &sid in &active_ids {
@@ -3394,7 +3677,48 @@ fn serve_batched(
                             prev2_pairs.push(p2[1] as i32);
                         }
                         want_mode = if !any_sample { 0 } else if all_topk128 { 2 } else { 1 };
-                        let rrc = if want_mode == 2 {
+                        if b_cnt == 1 && brane_hybrid_spec_on() {
+                            let s0 = active_ids[0] as usize;
+                            if let Some(SlotState::Decoding(st0)) = slots[s0].as_mut() {
+                                if st0.ngram_cooldown == 0 {
+                                    st0.seq.push(st0.next_tok);
+                                    let ng_opt = brane_ngram_propose(&st0.seq, k_draft);
+                                    st0.seq.pop();
+                                    if let Some(ng) = ng_opt {
+                                        if ng.len() == k_draft {
+                                            for (j, &dt) in ng.iter().enumerate() {
+                                                drafts_flat[j] = dt;
+                                            }
+                                            used_ngram = true;
+                                        }
+                                    }
+                                } else {
+                                    st0.ngram_cooldown -= 1;
+                                }
+                            }
+                        }
+                        let rrc = if used_ngram {
+                            let logits_ptr = if want_mode == 1 {
+                                let need = m_tot * 248320;
+                                if spec_logits_buf.len() < need { spec_logits_buf.resize(need, 0.0); }
+                                spec_logits_buf.as_mut_ptr()
+                            } else {
+                                std::ptr::null_mut()
+                            };
+                            let (ti_ptr, tv_ptr) = if want_mode == 2 {
+                                (spec_top_ids.as_mut_ptr(), spec_top_vals.as_mut_ptr())
+                            } else {
+                                (std::ptr::null_mut(), std::ptr::null_mut())
+                            };
+                            unsafe {
+                                qwen4_ngram_batch_verify(
+                                    engine, active_ids.as_ptr(), pos_arr.as_ptr(),
+                                    anchor_ids.as_ptr(), drafts_flat.as_ptr(), prev2_pairs.as_ptr(),
+                                    b_cnt as i32, k_step as i32, tok_out.as_mut_ptr(),
+                                    logits_ptr, ti_ptr, tv_ptr, want_mode,
+                                )
+                            }
+                        } else if want_mode == 2 {
                             unsafe {
                                 qwen4_dflash_batch_round_topk(
                                     engine, active_ids.as_ptr(), pos_arr.as_ptr(),
@@ -3420,7 +3744,7 @@ fn serve_batched(
                                 )
                             }
                         };
-                        if rrc != 0 { panic!("qwen4_dflash_batch_round {rrc} mode={want_mode}"); }
+                        if rrc != 0 { panic!("qwen4_dflash_batch_round {rrc} mode={want_mode} ngram={used_ngram}"); }
                     } else {
                         let mut anchor_ids = Vec::with_capacity(b_cnt);
                         let mut emb_a_batch = Vec::with_capacity(b_cnt * 2048);
@@ -3473,8 +3797,8 @@ fn serve_batched(
                     }
 
                     let mut commits: Vec<(Vec<i64>, i64)> = Vec::with_capacity(b_cnt);
-                    let mut acc_arr = Vec::with_capacity(b_cnt);
-                    let mut cache_len_arr = Vec::with_capacity(b_cnt);
+                    acc_arr.clear();
+                    cache_len_arr.clear();
                     for (b, &sid) in active_ids.iter().enumerate() {
                         let Some(SlotState::Decoding(st)) = slots[sid as usize].as_mut() else { unreachable!() };
                         let drafts_b = &drafts_flat[b * n_draft..(b * n_draft + k_draft)];
@@ -3521,6 +3845,7 @@ fn serve_batched(
                             st.rounds += 1;
                             st.al_sum += acc_b as u32;
                             st.drafted += k_draft as u32;
+                            if used_ngram && acc_b <= 1 { st.ngram_cooldown = 2; }
                             if spec.adaptive { st.ema.observe((acc_b - 1) as u32, k_draft as u32); }
                             st.accepted += (acc_b - 1) as u32;
                             for &ntok in commit.iter().skip(1).chain(std::iter::once(&pending_tok)) {
@@ -3535,7 +3860,7 @@ fn serve_batched(
                                     finish_now = Some("stop");
                                     break;
                                 }
-                                if st.generated.len() >= st.max_tokens {
+                                if st.generated.len() >= st.max_tokens || (!st.ignore_eos && repeat_guard_enabled() && crate::serve::detect_repetition_loop(&st.generated)) {
                                     finish_now = Some("length");
                                     break;
                                 }
@@ -3658,7 +3983,7 @@ fn serve_batched(
                                 drop_now = true;
                             } else if (!st.ignore_eos && is_eos(ntok)) || stop_hit {
                                 finish_now = Some("stop");
-                            } else if st.generated.len() >= st.max_tokens {
+                            } else if st.generated.len() >= st.max_tokens || (!st.ignore_eos && repeat_guard_enabled() && crate::serve::detect_repetition_loop(&st.generated)) {
                                 finish_now = Some("length");
                             } else {
                                 st.next_tok = ntok;
@@ -3720,7 +4045,7 @@ fn serve_batched(
                             drop_now = true;
                         } else if (!st.ignore_eos && is_eos(next_tok)) || stop_hit {
                             finish_now = Some("stop");
-                        } else if st.generated.len() >= st.max_tokens {
+                        } else if st.generated.len() >= st.max_tokens || (!st.ignore_eos && repeat_guard_enabled() && crate::serve::detect_repetition_loop(&st.generated)) {
                             finish_now = Some("length");
                         } else {
                             st.seq.push(next_tok);
@@ -4130,5 +4455,76 @@ pub fn dump_stem(args: &[String]) {
         );
         std::fs::write(&sample0_out, &json).unwrap();
         eprintln!("DUMP_STEM_SAMPLE0 id {id} prompt_len {prompt_len} positions {} out {sample0_out}", seq.len());
+    }
+}
+
+
+#[cfg(test)]
+mod stage3b_graph_key_tests {
+    /// Replication of the decode-round graph key in cuda/step_batch.cu
+    /// (`int key = (B & 63) | (((p->tap_mode + 2) & 15) << 6) | ((regime & 1) << 10)
+    ///                        | ((want_logits & 3) << 11) | ((k_step & 31) << 13);`)
+    /// after the Sprint 3B bitmask fix. Byte-faithful: B uses bits 0-5,
+    /// tap uses bits 6-9, regime bit 10, want_logits bits 11-12, k_step bits 13-17.
+    fn round_key(b: u32, tap: u32, regime: u32, want: u32, k_step: u32) -> u32 {
+        (b & 63)
+            | (((tap + 2) & 15) << 6)
+            | ((regime & 1) << 10)
+            | ((want & 3) << 11)
+            | ((k_step & 31) << 13)
+    }
+
+    #[test]
+    fn key_ok_for_k_step_up_to_16() {
+        // every (B, tap, regime, want, k_step) combo must be unique
+        for b in 1..=16usize {
+            for tap in 0..=5usize {
+                for regime in 0..=1usize {
+                    for want in 0..=2usize {
+                        for k_step in 1..=16usize {
+                            let key = round_key(b as u32, tap as u32, regime as u32, want as u32, k_step as u32);
+                            let b_bits = key & 63;
+                            assert_eq!(b_bits as usize, b, "B bits wrong for key {key:#x}");
+                            let tap_bits = (key >> 6) & 15;
+                            assert_eq!(tap_bits as usize, (tap + 2) & 15, "tap bits wrong for key {key:#x}");
+                            let k_bits = (key >> 13) & 31;
+                            assert_eq!(k_bits as usize, k_step, "k_step bits wrong for key {key:#x}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn key_uniqueness_full_grid() {
+        let mut seen = std::collections::HashSet::new();
+        for b in 1..=16usize {
+            for tap in 0..=5usize {
+                for regime in 0..=1usize {
+                    for want in 0..=2usize {
+                        for k_step in 1..=16usize {
+                            let key = round_key(b as u32, tap as u32, regime as u32, want as u32, k_step as u32);
+                            assert!(seen.insert(key), "collision on key {key:#x} (b={b} tap={tap} regime={regime} want={want} k_step={k_step})");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(seen.len(), 16 * 6 * 2 * 3 * 16, "expected unique keys");
+    }
+
+    #[test]
+    fn snap_grid_matches_original_behavior_for_default_cap() {
+        // Snap grid {3,5,7} (default cap 7) reproduces the legacy snap rules
+        // (k<4→3, k<6→5, else 7) exactly.
+        let grid: Vec<usize> = vec![3, 5, 7];
+        let pick = |k: usize| grid.iter().copied().find(|&g| g >= k).unwrap_or(3);
+        let legacy = |k: usize| if k < 4 { 3 } else if k < 6 { 5 } else { 7 };
+        for k in 3..=7usize { assert_eq!(pick(k), legacy(k), "grid must match legacy rule for k={k}"); }
+        // extended grid {3,5,7,11,15}
+        let grid16: Vec<usize> = vec![3, 5, 7, 11, 15];
+        let pick16 = |k: usize| grid16.iter().copied().find(|&g| g >= k).unwrap_or(3);
+        for k in 3..=15usize { assert!(pick16(k) >= k && pick16(k) <= 15); }
     }
 }

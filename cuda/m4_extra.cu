@@ -17,6 +17,7 @@ extern "C" int qwen4_tf_moe_prepare(int layer, unsigned char* gw, unsigned char*
     unsigned char* uw, unsigned char* us, float* uts, unsigned char* dw, unsigned char* ds, float* dts);
 extern "C" int qwen4_tf_moe(int layer, const float* x, const int* ids, const float* topw, float* y, int M);
 extern "C" int qwen4_tf_moe_shared(int layer, const float* x, const int* ids, const float* topw, const float* shared, const float* sig, float* y, int M);
+extern "C" int qwen4_tf_moe_shared_bf(int layer, const float* x, const int* ids, const float* topw, const __nv_bfloat16* shared_bf, const float* sh_as, const float* sh_bs, const float* sig, float* y, int M);
 extern "C" void qwen4_sub_begin(Persist* p, int code);
 extern "C" void qwen4_sub_end(Persist* p);
 
@@ -24,6 +25,12 @@ extern "C" int qwen4_tf_qsa_dense(const float* q, const __nv_bfloat16* k, const 
 extern "C" int qwen4_tf_qsa_sparse(const float* q, const __nv_bfloat16* k, const __nv_bfloat16* v, const int* ids, float* out, int pos, int rows);
 extern "C" void qwen4_gdn_bind_wide(Qwen4GdnCoreParams* p, float* base);
 extern "C" int qwen4_launch_gdn_wide(const Qwen4GdnCoreParams* params);
+extern "C" int qwen4_launch_gdn_wide_bf16_qkvz(const Qwen4GdnCoreParams* params, const __nv_bfloat16* qkvz_bf, const float* as, const float* bs);
+extern "C" int qwen4_launch_gdn_wide_bf16_qkvz_fp8(const Qwen4GdnCoreParams* params, const __nv_bfloat16* qkvz_bf, const float* as, const float* bs, unsigned char* out_xq, float* out_xs);
+extern "C" int qwen4_dense_bf16_mnk_reuse(const unsigned short* w, float* y, int M, int N, int K);
+extern "C" int qwen4_dense_fp8_mnk_reuse_raw_bf16(const unsigned char* w, __nv_bfloat16* y, const float** x_scale_out, int M, int N, int K);
+extern "C" int qwen4_dense_fp8_get_xbuf(int M, int K, unsigned char** xq_out, float** xs_out);
+extern "C" int qwen4_dense_fp8_mnk_preq(const unsigned char* xq, const float* xs, const unsigned char* w, const float* scale, float* y, int M, int N, int K);
 
 #include <cuda_bf16.h>
 #include <cstdio>
@@ -491,13 +498,14 @@ __global__ void add_shared_m_kernel(const float* routed, const float* shared, co
     out[i] = routed[i] + shared[i] * sv;
 }
 
+static inline bool brane_not_capturing() { cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone; cudaStreamIsCapturing(cudaStreamPerThread, &st); return st == cudaStreamCaptureStatusNone; }
 static void run_hc(Persist* p, const float* h, const float* block, const float* prev_inj,
                    const float* norm, const unsigned short* down, const unsigned short* up,
                    float* h_out, float* y, float* inj_out, int M, int has_prev, int use_combine,
                    const unsigned char* down_fp8 = nullptr, const float* down_s = nullptr,
                    const unsigned char* up_fp8 = nullptr, const float* up_s = nullptr) {
     qwen4_sub_begin(p, 111);
-    if (M > 32) {
+    if (M >= 128 && brane_not_capturing()) {
         Qwen4HcParams hp{};
         hp.h_prev = h;
         hp.block_out = has_prev ? block : nullptr;
@@ -521,7 +529,7 @@ static void run_hc(Persist* p, const float* h, const float* block, const float* 
         qwen4_sub_end(p);
         return;
     }
-    if (down_fp8 && up_fp8) {
+    if (down_fp8 && up_fp8 && M <= 32) {
         Qwen4HcParams hp{};
         hp.h_prev = h;
         hp.block_out = has_prev ? block : nullptr;
@@ -558,6 +566,10 @@ static void run_hc(Persist* p, const float* h, const float* block, const float* 
         hp.h_out = h_out + (size_t)off * 8192;
         hp.xn = p->bxn;
         hp.lowrank = p->blow;
+        hp.w_down_fp8 = down_fp8;
+        hp.s_down_fp8 = down_s;
+        hp.w_up_fp8 = up_fp8;
+        hp.s_up_fp8 = up_s;
         hp.inj = (use_combine && inj_out) ? inj_out + (size_t)off * 4 : nullptr;
         hp.y = y + (size_t)off * 2048;
         hp.M = m;
@@ -736,27 +748,6 @@ __global__ void silu_mul_fused_kernel(const float* __restrict__ gu, float* __res
 
 static void run_gdn(Persist* p, Layer& L, int M) {
     const float *qkv_p = p->bqkv, *z_p = p->bz, *a_p = p->ba, *b_p = p->bpb;
-    qwen4_sub_begin(p, 101);
-    if (L.gdn_qkvz.w) {
-        const float* xscale = nullptr;
-        __nv_bfloat16* gdn_bf_buf = reinterpret_cast<__nv_bfloat16*>(p->bgdn_qkvz);
-        if (gemm_cs_raw_bf16(L.gdn_qkvz, p->bblock, gdn_bf_buf, &xscale, M)) {
-            split_gdn_qkvz_scaled_bf4<<<dim3((3072 + 255) / 256, M), 256, 0, cudaStreamPerThread>>>(
-                gdn_bf_buf, xscale, L.gdn_qkvz.scales, p->bqkv, p->bz, M);
-        } else if (gemm_cs_raw(L.gdn_qkvz, p->bblock, p->bgdn_qkvz, &xscale, M)) {
-            split_gdn_qkvz_scaled_f4<<<dim3((3072 + 255) / 256, M), 256, 0, cudaStreamPerThread>>>(
-                p->bgdn_qkvz, xscale, L.gdn_qkvz.scales, p->bqkv, p->bz, M);
-        } else if (M == 1) {
-            qkv_p = p->bgdn_qkvz;
-            z_p = p->bgdn_qkvz + 8192;
-        } else {
-            split_gdn_qkvz_kernel<<<dim3((12288 + 255) / 256, M), 256, 0, cudaStreamPerThread>>>(p->bgdn_qkvz, p->bqkv, p->bz, M);
-        }
-    } else {
-        gemm_cs(L.qkv, p->bblock, p->bqkv, M);
-        gemm_cs(L.z, p->bblock, p->bz, M);
-    }
-    qwen4_sub_end(p);
     qwen4_sub_begin(p, 102);
     if (L.gdn_ab.w) {
         gemm_cs(L.gdn_ab, p->bblock, p->bgdn_ab, M);
@@ -769,6 +760,37 @@ static void run_gdn(Persist* p, Layer& L, int M) {
     } else {
         gemm_cs(L.a, p->bblock, p->ba, M);
         gemm_cs(L.b, p->bblock, p->bpb, M);
+    }
+    qwen4_sub_end(p);
+    qwen4_sub_begin(p, 101);
+    bool fused_bf_qkvz = false;
+    const float* qkvz_xscale = nullptr;
+    __nv_bfloat16* gdn_bf_buf = reinterpret_cast<__nv_bfloat16*>(p->bgdn_qkvz);
+    if (L.gdn_qkvz.w) {
+        const float* xscale = nullptr;
+        bool reused_fp8 = (M > 64 && L.gdn_ab.w && L.gdn_ab.kind == 1 && L.gdn_qkvz.kind == 1 &&
+                           L.gdn_qkvz.w && L.gdn_qkvz.scales && (L.gdn_qkvz.K % 16) == 0 &&
+                           qwen4_dense_fp8_mnk_reuse_raw_bf16(L.gdn_qkvz.w, gdn_bf_buf, &xscale, M, L.gdn_qkvz.N, L.gdn_qkvz.K) == 0);
+        if (reused_fp8 || gemm_cs_raw_bf16(L.gdn_qkvz, p->bblock, gdn_bf_buf, &xscale, M)) {
+            if (M >= 64) {
+                fused_bf_qkvz = true;
+                qkvz_xscale = xscale;
+            } else {
+                split_gdn_qkvz_scaled_bf4<<<dim3((3072 + 255) / 256, M), 256, 0, cudaStreamPerThread>>>(
+                    gdn_bf_buf, xscale, L.gdn_qkvz.scales, p->bqkv, p->bz, M);
+            }
+        } else if (gemm_cs_raw(L.gdn_qkvz, p->bblock, p->bgdn_qkvz, &xscale, M)) {
+            split_gdn_qkvz_scaled_f4<<<dim3((3072 + 255) / 256, M), 256, 0, cudaStreamPerThread>>>(
+                p->bgdn_qkvz, xscale, L.gdn_qkvz.scales, p->bqkv, p->bz, M);
+        } else if (M == 1) {
+            qkv_p = p->bgdn_qkvz;
+            z_p = p->bgdn_qkvz + 8192;
+        } else {
+            split_gdn_qkvz_kernel<<<dim3((12288 + 255) / 256, M), 256, 0, cudaStreamPerThread>>>(p->bgdn_qkvz, p->bqkv, p->bz, M);
+        }
+    } else {
+        gemm_cs(L.qkv, p->bblock, p->bqkv, M);
+        gemm_cs(L.z, p->bblock, p->bz, M);
     }
     qwen4_sub_end(p);
     qwen4_sub_begin(p, 103);
@@ -788,7 +810,22 @@ static void run_gdn(Persist* p, Layer& L, int M) {
         gp.M = M;
         gp.ssm_bf16 = p->ssm_bf16;
         qwen4_gdn_bind_wide(&gp, p->gdn_scratch_wide);
-        ck_launch(qwen4_launch_gdn_wide(&gp), "gdn-wide");
+        unsigned char* out_xq = nullptr;
+        float* out_xs = nullptr;
+        bool direct_fp8_out = (fused_bf_qkvz && M > 64 && L.out_proj.kind == 1 && L.out_proj.w && L.out_proj.scales &&
+                               qwen4_dense_fp8_get_xbuf(M, 4096, &out_xq, &out_xs) == 0);
+        if (direct_fp8_out) {
+            ck_launch(qwen4_launch_gdn_wide_bf16_qkvz_fp8(&gp, gdn_bf_buf, qkvz_xscale, L.gdn_qkvz.scales, out_xq, out_xs), "gdn-wide-fp8");
+            qwen4_sub_end(p);
+            qwen4_sub_begin(p, 104);
+            ck_launch(qwen4_dense_fp8_mnk_preq(out_xq, out_xs, L.out_proj.w, L.out_proj.scales, p->battn, M, L.out_proj.N, L.out_proj.K), "gdn-out-preq");
+            qwen4_sub_end(p);
+            return;
+        } else if (fused_bf_qkvz) {
+            ck_launch(qwen4_launch_gdn_wide_bf16_qkvz(&gp, gdn_bf_buf, qkvz_xscale, L.gdn_qkvz.scales), "gdn-wide-bf");
+        } else {
+            ck_launch(qwen4_launch_gdn_wide(&gp), "gdn-wide");
+        }
     } else for (int off = 0; off < M; off += 8) {
         int m = M - off;
         if (m > 8) m = 8;
@@ -881,6 +918,113 @@ static void moe_cos(const char* tag, const float* got, const float* ref, int n) 
     free(a);
 }
 
+
+// ?? Brane-Worker MoE Expert Profiler & Static Mask (env-gated, 0 overhead when unset) ??
+static int g_brane_exp_init = 0;
+static unsigned long long* g_brane_exp_hist = nullptr;
+static unsigned char* g_brane_exp_mask = nullptr;
+
+__global__ void brane_apply_mask_kernel(float* logits, const unsigned char* mask, int n) {
+    int e = (int)threadIdx.x;
+    if (e < n && mask[e] == 0) {
+        logits[(size_t)blockIdx.x * n + e] = -1e30f;
+    }
+}
+
+__global__ void brane_record_hist_kernel(const int* ids, unsigned long long* hist) {
+    int k = (int)threadIdx.x;
+    if (k < 8) {
+        int e = ids[(size_t)blockIdx.x * 8 + k];
+        if (e >= 0 && e < 256) atomicAdd(&hist[e], 1ULL);
+    }
+}
+
+static void brane_init_expert_hooks() {
+    if (g_brane_exp_init) return;
+    g_brane_exp_init = 1;
+    const char* prof = getenv("BRANE_EXPERT_PROFILE");
+    if (prof && prof[0] && strcmp(prof, "0") != 0) {
+        if (cudaMalloc(&g_brane_exp_hist, 40 * 256 * sizeof(unsigned long long)) == cudaSuccess) {
+            cudaMemset(g_brane_exp_hist, 0, 40 * 256 * sizeof(unsigned long long));
+            fprintf(stderr, "BRANE_EXPERT_PROFILE enabled (40x256 GPU histogram)\n");
+        }
+    }
+    const char* mpath = getenv("BRANE_EXPERT_MASK");
+    if (mpath && mpath[0]) {
+        FILE* f = fopen(mpath, "r");
+        if (f) {
+            unsigned char hmask[40 * 256];
+            memset(hmask, 1, sizeof(hmask));
+            char line[1024];
+            int li = 0, kept = 0;
+            while (li < 40 && fgets(line, sizeof(line), f)) {
+                int col = 0;
+                for (int i = 0; line[i] && col < 256; ++i) {
+                    if (line[i] == '0' || line[i] == '1') {
+                        hmask[li * 256 + col] = (unsigned char)(line[i] - '0');
+                        if (line[i] == '1') kept++;
+                        col++;
+                    }
+                }
+                if (col > 0) li++;
+            }
+            fclose(f);
+            if (cudaMalloc(&g_brane_exp_mask, sizeof(hmask)) == cudaSuccess) {
+                cudaMemcpy(g_brane_exp_mask, hmask, sizeof(hmask), cudaMemcpyHostToDevice);
+                fprintf(stderr, "BRANE_EXPERT_MASK loaded from %s: %d/%d experts active (%.1f%%)\n",
+                        mpath, kept, 40 * 256, 100.0 * kept / (40.0 * 256.0));
+            }
+        }
+    }
+}
+
+extern "C" int brane_dump_expert_profile(const char* path) {
+    if (!g_brane_exp_hist || !path) return -1;
+    unsigned long long h[40 * 256];
+    cudaDeviceSynchronize();
+    if (cudaMemcpy(h, g_brane_exp_hist, sizeof(h), cudaMemcpyDeviceToHost) != cudaSuccess) return -2;
+    FILE* f = fopen(path, "w");
+    if (!f) return -3;
+    fprintf(f, "layer,expert,count\n");
+    for (int l = 0; l < 40; ++l) {
+        for (int e = 0; e < 256; ++e) {
+            fprintf(f, "%d,%d,%llu\n", l, e, h[l * 256 + e]);
+        }
+    }
+    fclose(f);
+    return 0;
+}
+
+
+static int brane_topk() {
+    static int k = -1;
+    if (k < 0) {
+        const char* e = getenv("BRANE_TOPK");
+        int v = e ? atoi(e) : 8;
+        k = (v >= 1 && v <= 8) ? v : 8;
+        if (k < 8) fprintf(stderr, "BRANE_TOPK active: top-%d/8 experts per token\n", k);
+    }
+    return k;
+}
+
+__global__ void brane_apply_topk_kernel(int* ids, float* w, int topk) {
+    int m = (int)blockIdx.x;
+    int lane = (int)threadIdx.x;
+    if (lane >= 8) return;
+    __shared__ float sw[8];
+    float my_w = (lane < topk) ? w[m * 8 + lane] : 0.f;
+    sw[lane] = my_w;
+    __syncthreads();
+    float sum = 0.f;
+    for (int i = 0; i < topk; ++i) sum += sw[i];
+    if (lane < topk) {
+        w[m * 8 + lane] = (sum > 0.f) ? (my_w / sum) : (1.f / (float)topk);
+    } else {
+        ids[m * 8 + lane] = -1;
+        w[m * 8 + lane] = 0.f;
+    }
+}
+
 static void moe_unified(Persist* p, Layer& L, int M) {
     int li = (int)(&L - p->layers);
     int do_cmp = 0;
@@ -943,21 +1087,41 @@ static void moe_unified(Persist* p, Layer& L, int M) {
     qwen4_sub_end(p);
     qwen4_sub_begin(p, 122);
     if (L.se_gu.w) {
-        gemm_cs(L.se_gu, p->bblock, p->bsh_gu, M);
+        if (M > 64 && L.router.kind == 0 && L.se_gu.kind == 0 &&
+            qwen4_dense_bf16_mnk_reuse((const unsigned short*)L.se_gu.w, p->bsh_gu, M, L.se_gu.N, L.se_gu.K) == 0) {
+        } else {
+            gemm_cs(L.se_gu, p->bblock, p->bsh_gu, M);
+        }
         silu_mul_fused_kernel<<<(M * kI + 255) / 256, 256, 0, cudaStreamPerThread>>>(p->bsh_gu, p->bshm, M);
     } else {
         gemm_cs(L.se_gate, p->bblock, p->bshg, M);
         gemm_cs(L.se_up, p->bblock, p->bshu, M);
         silu_mul_kernel<<<(M * kI + 255) / 256, 256>>>(p->bshg, p->bshu, p->bshm, M * kI);
     }
-    gemm_cs(L.se_down, p->bshm, p->bshd, M);
+    bool se_bf_fused = false;
+    const float* se_xscale = nullptr;
+    __nv_bfloat16* se_bf_buf = reinterpret_cast<__nv_bfloat16*>(p->bshd);
+    if (M > 64 && L.se_down.kind == 1 && gemm_cs_raw_bf16(L.se_down, p->bshm, se_bf_buf, &se_xscale, M)) {
+        se_bf_fused = true;
+    } else {
+        gemm_cs(L.se_down, p->bshm, p->bshd, M);
+    }
     gemv_fp32_kernel<<<dim3(1, M), 128, kH * sizeof(float)>>>(L.se_gatew, p->bblock, p->bsig, 1, kH);
     qwen4_sub_end(p);
     qwen4_sub_begin(p, 123);
-    top8_kernel<<<M, 32>>>(p->blogits, p->moe_ids, p->moe_wt, kExperts);
+    if (!g_brane_exp_init) brane_init_expert_hooks();
+    int n_exp = brane_layer_experts(li);
+    if (g_brane_exp_mask && n_exp == kExperts) brane_apply_mask_kernel<<<M, 256>>>(p->blogits, g_brane_exp_mask + li * kExperts, kExperts);
+    top8_kernel<<<M, 32>>>(p->blogits, p->moe_ids, p->moe_wt, n_exp);
+    if (brane_topk() < 8) brane_apply_topk_kernel<<<M, 8>>>(p->moe_ids, p->moe_wt, brane_topk());
+    if (g_brane_exp_hist) brane_record_hist_kernel<<<M, 8>>>(p->moe_ids, g_brane_exp_hist + li * kExperts);
     qwen4_sub_end(p);
     qwen4_sub_begin(p, 124);
-    ck_launch(qwen4_tf_moe_shared(li, p->bblock, p->moe_ids, p->moe_wt, p->bshd, p->bsig, p->bmoe, M), "tf-moe-sh");
+    if (se_bf_fused && qwen4_tf_moe_shared_bf(li, p->bblock, p->moe_ids, p->moe_wt, se_bf_buf, se_xscale, L.se_down.scales, p->bsig, p->bmoe, M) == 0) {
+    } else {
+        if (se_bf_fused) gemm_cs(L.se_down, p->bshm, p->bshd, M);
+        ck_launch(qwen4_tf_moe_shared(li, p->bblock, p->moe_ids, p->moe_wt, p->bshd, p->bsig, p->bmoe, M), "tf-moe-sh");
+    }
     qwen4_sub_end(p);
 }
 

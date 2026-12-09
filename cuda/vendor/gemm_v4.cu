@@ -203,36 +203,65 @@ static int g_lt_next = 0;
 __global__ void quant_rows_e4m3(const float* __restrict__ x, unsigned char* __restrict__ y, float* __restrict__ scale, int M, int K) {
     int m = (int)blockIdx.x;
     if (m >= M) return;
+    int tid = (int)threadIdx.x;
+    int bdim = (int)blockDim.x;
+    int k4 = K >> 2;
+    bool cached = ((K & 3) == 0) && (k4 <= bdim * 4);
+    float4 reg[4];
     float a = 0.f;
-    if ((K & 3) == 0) {
-        int k4 = K >> 2;
+    if (cached) {
         const float4* x4 = reinterpret_cast<const float4*>(x + (size_t)m * K);
-        for (int i = (int)threadIdx.x; i < k4; i += (int)blockDim.x) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            int i = tid + r * bdim;
+            if (i < k4) {
+                float4 f = x4[i];
+                reg[r] = f;
+                a = fmaxf(a, fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)), fmaxf(fabsf(f.z), fabsf(f.w))));
+            }
+        }
+    } else if ((K & 3) == 0) {
+        const float4* x4 = reinterpret_cast<const float4*>(x + (size_t)m * K);
+        for (int i = tid; i < k4; i += bdim) {
             float4 f = x4[i];
             a = fmaxf(a, fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)), fmaxf(fabsf(f.z), fabsf(f.w))));
         }
     } else {
-        for (int k = (int)threadIdx.x; k < K; k += (int)blockDim.x)
+        for (int k = tid; k < K; k += bdim)
             a = fmaxf(a, fabsf(x[(size_t)m * K + k]));
     }
     for (int off = 16; off > 0; off >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, off));
     __shared__ float sm[8];
-    int warp = (int)threadIdx.x >> 5;
-    int lane = (int)threadIdx.x & 31;
+    int warp = tid >> 5;
+    int lane = tid & 31;
     if (lane == 0) sm[warp] = a;
     __syncthreads();
     if (warp == 0) {
-        a = (lane < ((int)blockDim.x >> 5)) ? sm[lane] : 0.f;
+        a = (lane < (bdim >> 5)) ? sm[lane] : 0.f;
         for (int off = 16; off > 0; off >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, off));
-        if (lane == 0) scale[m] = a > 0.f ? a / 448.f : 1.f;
+        if (lane == 0) sm[0] = a > 0.f ? a / 448.f : 1.f;
+        if (lane == 0) scale[m] = sm[0];
     }
     __syncthreads();
-    float inv = 1.f / scale[m];
-    if ((K & 3) == 0) {
-        int k4 = K >> 2;
+    float inv = 1.f / sm[0];
+    if (cached) {
+        uint32_t* y4 = reinterpret_cast<uint32_t*>(y + (size_t)m * K);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            int i = tid + r * bdim;
+            if (i < k4) {
+                float4 f = reg[r];
+                uint32_t b0 = (uint32_t)(unsigned char)__nv_cvt_float_to_fp8(f.x * inv, __NV_SATFINITE, __NV_E4M3);
+                uint32_t b1 = (uint32_t)(unsigned char)__nv_cvt_float_to_fp8(f.y * inv, __NV_SATFINITE, __NV_E4M3);
+                uint32_t b2 = (uint32_t)(unsigned char)__nv_cvt_float_to_fp8(f.z * inv, __NV_SATFINITE, __NV_E4M3);
+                uint32_t b3 = (uint32_t)(unsigned char)__nv_cvt_float_to_fp8(f.w * inv, __NV_SATFINITE, __NV_E4M3);
+                y4[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            }
+        }
+    } else if ((K & 3) == 0) {
         const float4* x4 = reinterpret_cast<const float4*>(x + (size_t)m * K);
         uint32_t* y4 = reinterpret_cast<uint32_t*>(y + (size_t)m * K);
-        for (int i = (int)threadIdx.x; i < k4; i += (int)blockDim.x) {
+        for (int i = tid; i < k4; i += bdim) {
             float4 f = x4[i];
             uint32_t b0 = (uint32_t)(unsigned char)__nv_cvt_float_to_fp8(f.x * inv, __NV_SATFINITE, __NV_E4M3);
             uint32_t b1 = (uint32_t)(unsigned char)__nv_cvt_float_to_fp8(f.y * inv, __NV_SATFINITE, __NV_E4M3);
@@ -241,7 +270,7 @@ __global__ void quant_rows_e4m3(const float* __restrict__ x, unsigned char* __re
             y4[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
         }
     } else {
-        for (int k = (int)threadIdx.x; k < K; k += (int)blockDim.x) {
+        for (int k = tid; k < K; k += bdim) {
             float v = x[(size_t)m * K + k] * inv;
             y[(size_t)m * K + k] = (unsigned char)__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
         }
@@ -491,7 +520,7 @@ extern "C" int qwen4_dense_fp8_mnk(
     }
     int rc = ensure_fp8_xbuf(M, (size_t)M * (size_t)K);
     if (rc) return rc;
-    quant_rows_e4m3<<<M, 128, 0, cudaStreamPerThread>>>(x, g_xq, g_xs, M, K);
+    quant_rows_e4m3<<<M, (K >= 4096 ? 256 : 128), 0, cudaStreamPerThread>>>(x, g_xq, g_xs, M, K);
     rc = lt_ready(2, M, N, K, CUDA_R_8F_E4M3, CUDA_R_8F_E4M3);
     if (rc) return rc;
     rc = lt_run(w, g_xq, y);
@@ -522,7 +551,7 @@ extern "C" int qwen4_dense_fp8_mnk_raw(
     if (M < 64 || M > 8192 || N < 1 || K < 16 || (K & 15)) return 1;
     int rc = ensure_fp8_xbuf(M, (size_t)M * (size_t)K);
     if (rc) return rc;
-    quant_rows_e4m3<<<M, 128, 0, cudaStreamPerThread>>>(x, g_xq, g_xs, M, K);
+    quant_rows_e4m3<<<M, (K >= 4096 ? 256 : 128), 0, cudaStreamPerThread>>>(x, g_xq, g_xs, M, K);
     rc = lt_ready(2, M, N, K, CUDA_R_8F_E4M3, CUDA_R_8F_E4M3);
     if (rc) return rc;
     rc = lt_run(w, g_xq, y);
@@ -536,11 +565,38 @@ extern "C" int qwen4_dense_fp8_mnk_raw_bf16(
     if (M < 64 || M > 8192 || N < 1 || K < 16 || (K & 15)) return 1;
     int rc = ensure_fp8_xbuf(M, (size_t)M * (size_t)K);
     if (rc) return rc;
-    quant_rows_e4m3<<<M, 128, 0, cudaStreamPerThread>>>(x, g_xq, g_xs, M, K);
+    quant_rows_e4m3<<<M, (K >= 4096 ? 256 : 128), 0, cudaStreamPerThread>>>(x, g_xq, g_xs, M, K);
     rc = lt_ready(3, M, N, K, CUDA_R_8F_E4M3, CUDA_R_8F_E4M3, CUDA_R_16BF);
     if (rc) return rc;
     rc = lt_run(w, g_xq, y);
     if (rc) return rc;
     if (x_scale_out) *x_scale_out = g_xs;
     return (int)cudaGetLastError();
+}
+
+extern "C" int qwen4_dense_bf16_mnk_reuse(const unsigned short* w, float* y, int M, int N, int K) {
+    if (M < 64 || M > 8192 || N < 1 || K < 16 || !g_xbf) return 1;
+    int rc = lt_ready(1, M, N, K, CUDA_R_16BF, CUDA_R_16BF);
+    if (rc) return rc;
+    return lt_run(w, g_xbf, y);
+}
+
+extern "C" int qwen4_dense_fp8_mnk_reuse_raw_bf16(
+    const unsigned char* w, __nv_bfloat16* y, const float** x_scale_out, int M, int N, int K) {
+    if (M < 64 || M > 8192 || N < 1 || K < 16 || (K & 15) || !g_xq || !g_xs) return 1;
+    int rc = lt_ready(3, M, N, K, CUDA_R_8F_E4M3, CUDA_R_8F_E4M3, CUDA_R_16BF);
+    if (rc) return rc;
+    rc = lt_run(w, g_xq, y);
+    if (rc) return rc;
+    if (x_scale_out) *x_scale_out = g_xs;
+    return (int)cudaGetLastError();
+}
+
+extern "C" int qwen4_dense_fp8_get_xbuf(int M, int K, unsigned char** xq_out, float** xs_out) {
+    if (M < 1 || M > 8192 || K < 16) return 1;
+    int rc = ensure_fp8_xbuf(M, (size_t)M * (size_t)K);
+    if (rc) return rc;
+    *xq_out = g_xq;
+    *xs_out = g_xs;
+    return 0;
 }
