@@ -11,20 +11,30 @@ Pure Rust + custom RDNA 3.5 (`gfx1151`) HIP kernels for serving **Qwen4-35B-A3B*
 
 ## 2. Model Files
 
-Prepare the packed `.q4h` weights and tokenizer (or place them on `/dev/shm` for fast startup):
+Prepare the packed `.q4h` weights and tokenizer (or place the base model on `/dev/shm` for fast startup):
 
 | File | Default Path | Description |
 |---|---|---|
 | Base model | `/dev/shm/qwen4-g34mix.q4h` | Qwen4-35B-A3B G3/G4 mixed pack (`15.56 GiB`) |
-| MTP draft model | `/dev/shm/qwen4-mtp-1207-g4.q4h` | Official 1-layer MTP speculative draft head (repacked to G3 LM head at load by default) |
-| Tokenizer | `/models/Qwen4-35B-A3B-NVFP4/tiktoken.model` | Qwen4 tiktoken vocabulary |
+| MTP draft model | `/models/qwen4-mtp-1207-g4.q4h` | Official 1-layer MTP speculative draft head (`462 MiB`, repacked to G3 LM head at load by default) |
+| Tokenizer & PLE | `/models/Qwen4-35B-A3B-NVFP4/tiktoken.model` | Qwen4 tiktoken vocabulary (its parent directory is also auto-checked for Layer 1 PLE tables, or override via `--ple-dir` / `QWEN4_PLE_DIR`) |
+
+### Packing `.q4h` from Safetensors
+
+If you have the original Qwen4-35B-A3B safetensors directory instead of pre-packed `.q4h` files, pack it with the included Rust CLI:
+
+```bash
+cargo run --release --bin qwen4_pack -- \
+  --in /path/to/Qwen4-35B-A3B-NVFP4 \
+  --out /path/to/qwen4.q4h
+```
 
 All paths can be overridden via environment variables or CLI flags.
 
 ## 3. Quickstart (Build & Serve)
 
 ```bash
-git clone -b rocm-gfx1151 <repo-url> qwen4-rs
+git clone -b rocm-gfx1151 https://github.com/melon6142-eng/qwen4-rs.git
 cd qwen4-rs
 
 # 1. Compile gfx1151 HIP kernels (.hsaco) and release binary
@@ -40,6 +50,7 @@ Override defaults with environment variables:
 QWEN4_Q4H=/path/to/qwen4-g34mix.q4h \
 QWEN4_MTP=/path/to/qwen4-mtp-1207-g4.q4h \
 QWEN4_TOK=/path/to/tiktoken.model \
+QWEN4_PLE_DIR=/path/to/Qwen4-35B-A3B-NVFP4 \
 PORT=8732 SLOTS=4 MAX_SEQ=131072 DRAFT_VOCAB=49152 \
 ./scripts/serve_strix_halo.sh
 ```
@@ -51,7 +62,7 @@ systemd-run --user --unit=qwen4-hip-8732 --same-dir \
   -E DRAFT_VOCAB=49152 \
   ./target/release/qwen4_hip \
   --q4h /dev/shm/qwen4-g34mix.q4h \
-  --mtp /dev/shm/qwen4-mtp-1207-g4.q4h \
+  --mtp /models/qwen4-mtp-1207-g4.q4h \
   --tokenizer /models/Qwen4-35B-A3B-NVFP4/tiktoken.model \
   --max-seq 131072 --slots 4 --serve 8732
 
@@ -92,6 +103,7 @@ Example JSON payload for `POST /v1/chat/completions`:
 qwen4_hip --q4h <model.q4h>
           [--mtp <mtp.q4h>]
           [--tokenizer <tiktoken.model>]
+          [--ple-dir <model_dir>]
           [--max-seq 131072]
           [--slots 4]
           [--serve 8732]
@@ -105,6 +117,7 @@ qwen4_hip --q4h <model.q4h>
 | Variable | Default | Effect |
 |---|---|---|
 | `DRAFT_VOCAB` | `248320` (full) | Truncates MTP draft LM head vocabulary for faster drafting (`49152` recommended for English/code; unset or `248320` for multilingual/Korean). Target verification always uses the full 248K vocabulary (lossless). |
+| `QWEN4_PLE_DIR` | tokenizer parent dir | Directory containing Layer 1 PLE n-gram tables (optional; auto-detected from `--tokenizer` parent directory). |
 | `NO_G3_DRAFT_LM` | unset (`0`) | Set to `1` to keep the MTP draft LM head in G4 instead of repacking to G3 at load time. |
 | `HIP_ARCH` | `gfx1151` | Target AMDGPU architecture passed to `clang++` in `build_hip_gfx1151.sh`. |
 | `HIP_CLANG` | auto-detected | Explicit path to ROCm `clang++` binary. |
@@ -127,7 +140,7 @@ Measured with `/dev/shm/qwen4-g34mix.q4h` (`15.56 GiB`) + official 1-layer MTP s
 ```bash
 DRAFT_VOCAB=49152 ./target/release/qwen4_hip \
   --q4h /dev/shm/qwen4-g34mix.q4h \
-  --mtp /dev/shm/qwen4-mtp-1207-g4.q4h \
+  --mtp /models/qwen4-mtp-1207-g4.q4h \
   --tokenizer /models/Qwen4-35B-A3B-NVFP4/tiktoken.model \
   --prompt "Implement a complete doubly linked list in C with insert, delete, and reverse." \
   --tokens 512

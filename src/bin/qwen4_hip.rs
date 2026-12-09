@@ -798,6 +798,7 @@ fn main() {
     let mut dflash_path = "/models/qwen4-dflash2-gfx1151.q4h".to_string();
     let mut mtp_path = String::new();
     let mut tok_path = "/models/Qwen4-35B-A3B-NVFP4/tiktoken.model".to_string();
+    let mut ple_dir_arg = env::var("QWEN4_PLE_DIR").unwrap_or_default();
     let mut max_tokens = 64usize;
     let mut max_seq = 4096usize;
     let mut num_slots = 4usize;
@@ -815,6 +816,7 @@ fn main() {
             "--m5" => { USE_M5.store(true, Ordering::Relaxed); }
             "--m8" => { USE_M8.store(true, Ordering::Relaxed); }
             "--tokenizer" => { i += 1; tok_path = args[i].clone(); }
+            "--ple-dir" => { i += 1; ple_dir_arg = args[i].clone(); }
             "--tokens" | "--max-tokens" => { i += 1; max_tokens = args[i].parse().unwrap_or(64); }
             "--max-seq" => { i += 1; max_seq = args[i].parse().unwrap_or(4096); }
             "--slots" => { i += 1; num_slots = args[i].parse().unwrap_or(4).max(1); }
@@ -828,7 +830,7 @@ fn main() {
         i += 1;
     }
     if q4h_path.is_empty() {
-        eprintln!("Usage: qwen4_hip --q4h <model.q4h> [--mtp <mtp.q4h>] [--tokenizer <tiktoken.model>] [--max-seq 131072] [--slots 4] [--serve 8732] [--prompt \"...\"] [--tokens 64] [--no-spec]");
+        eprintln!("Usage: qwen4_hip --q4h <model.q4h> [--mtp <mtp.q4h>] [--tokenizer <tiktoken.model>] [--ple-dir <model_dir>] [--max-seq 131072] [--slots 4] [--serve 8732] [--prompt \"...\"] [--tokens 64] [--no-spec]");
         std::process::exit(1);
     }
 
@@ -841,10 +843,16 @@ fn main() {
         t_load.elapsed().as_secs_f64()
     );
     let mut engine = Qwen4HipEngine::from_q4h(HSACO, &pack, max_seq).expect("engine init failed");
-    let ple_dir = Path::new("/models/Qwen4-35B-A3B-NVFP4");
-    if ple_dir.exists() {
+    let ple_path_buf = if !ple_dir_arg.is_empty() {
+        std::path::PathBuf::from(&ple_dir_arg)
+    } else if let Some(parent) = Path::new(&tok_path).parent() {
+        if parent.exists() { parent.to_path_buf() } else { std::path::PathBuf::from("/models/Qwen4-35B-A3B-NVFP4") }
+    } else {
+        std::path::PathBuf::from("/models/Qwen4-35B-A3B-NVFP4")
+    };
+    if ple_path_buf.exists() {
         let tp = Instant::now();
-        match PleLayer1::load(&engine.module, ple_dir) {
+        match PleLayer1::load(&engine.module, &ple_path_buf) {
             Ok(ple) => { println!("[qwen4-hip] Layer 1 PLE n-gram table ENABLED (loaded in {:.2}s)", tp.elapsed().as_secs_f64()); engine.ple = Some(ple); }
             Err(e) => eprintln!("[qwen4-hip] PLE load warning: {e}"),
         }
