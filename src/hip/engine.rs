@@ -8,7 +8,7 @@
 
 #![allow(dead_code)]
 
-use super::{HipFunction, HipGraphExec, HipModule, HipStream, UnifiedBuf};
+use super::{GpuBuf, HipFunction, HipGraphExec, HipModule, HipStream, UnifiedBuf};
 use std::ffi::{c_int, c_void};
 
 pub const NUM_LAYERS: usize = 40;
@@ -54,6 +54,9 @@ pub struct Kernels {
     pub shared_gu_silu: HipFunction,
     pub shared_dn_add: HipFunction,
     pub argmax: HipFunction,
+    pub fwht256_f32_to_f16: HipFunction,
+    pub g4_wave32_fdot2_m1: HipFunction,
+    pub h256_m1_f16: super::GpuBuf<u16>,
 }
 
 impl Kernels {
@@ -83,6 +86,9 @@ impl Kernels {
             shared_gu_silu: module.get_fn("nvfp4_shared_gate_up_silu_f32"),
             shared_dn_add: module.get_fn("nvfp4_shared_down_gate_add_f32"),
             argmax: module.get_fn("argmax_f32"),
+            fwht256_f32_to_f16: module.get_fn("fwht256_f32_to_f16"),
+            g4_wave32_fdot2_m1: module.get_fn("g4_wave32_fdot2_m1"),
+            h256_m1_f16: super::GpuBuf::<u16>::alloc(HC_DIM),
         }
     }
 }
@@ -131,11 +137,11 @@ pub struct SlotState {
     pub max_seq: usize,
     pub pos: usize,
     // 30 GDN layers: conv_state [8192, 3] f32 + temporal [32, 128, 128] bf16
-    pub gdn_conv: Vec<UnifiedBuf<f32>>,
-    pub gdn_temporal: Vec<UnifiedBuf<u16>>,
+    pub gdn_conv: Vec<GpuBuf<f32>>,
+    pub gdn_temporal: Vec<GpuBuf<u16>>,
     // 10 QSA layers: k_cache & v_cache [max_seq, 2, 256] bf16
-    pub qsa_k: Vec<UnifiedBuf<u16>>,
-    pub qsa_v: Vec<UnifiedBuf<u16>>,
+    pub qsa_k: Vec<GpuBuf<u16>>,
+    pub qsa_v: Vec<GpuBuf<u16>>,
 }
 
 impl SlotState {
@@ -143,26 +149,26 @@ impl SlotState {
         let mut gdn_conv = Vec::with_capacity(30);
         let mut gdn_temporal = Vec::with_capacity(30);
         for _ in 0..30 {
-            let mut c = UnifiedBuf::<f32>::alloc(8192 * 3);
-            c.as_mut_slice().fill(0.0);
-            let mut t = UnifiedBuf::<u16>::alloc(GDN_V_HEADS * GDN_HEAD_DIM * GDN_HEAD_DIM);
-            t.as_mut_slice().fill(0);
+            let c = GpuBuf::<f32>::alloc(8192 * 3);
+            c.zero();
+            let t = GpuBuf::<u16>::alloc(GDN_V_HEADS * GDN_HEAD_DIM * GDN_HEAD_DIM);
+            t.zero();
             gdn_conv.push(c);
             gdn_temporal.push(t);
         }
         let mut qsa_k = Vec::with_capacity(10);
         let mut qsa_v = Vec::with_capacity(10);
         for _ in 0..10 {
-            qsa_k.push(UnifiedBuf::<u16>::alloc(max_seq * QSA_KV_HEADS * QSA_HEAD_DIM));
-            qsa_v.push(UnifiedBuf::<u16>::alloc(max_seq * QSA_KV_HEADS * QSA_HEAD_DIM));
+            qsa_k.push(GpuBuf::<u16>::alloc(max_seq * QSA_KV_HEADS * QSA_HEAD_DIM));
+            qsa_v.push(GpuBuf::<u16>::alloc(max_seq * QSA_KV_HEADS * QSA_HEAD_DIM));
         }
         Self { max_seq, pos: 0, gdn_conv, gdn_temporal, qsa_k, qsa_v }
     }
 
     pub fn reset(&mut self) {
         self.pos = 0;
-        for c in &mut self.gdn_conv { c.as_mut_slice().fill(0.0); }
-        for t in &mut self.gdn_temporal { t.as_mut_slice().fill(0); }
+        for c in &self.gdn_conv { c.zero(); }
+        for t in &self.gdn_temporal { t.zero(); }
     }
 }
 
@@ -194,7 +200,7 @@ pub struct DecodeScratch {
     pub shared_g: UnifiedBuf<f32>,    // [512]
     pub shared_u: UnifiedBuf<f32>,    // [512]
     pub shared_out: UnifiedBuf<f32>,  // [2048]
-    pub logits: UnifiedBuf<f32>,      // [248320]
+    pub logits: GpuBuf<f32>,      // [248320]
     pub out_tok: UnifiedBuf<i32>,     // [1]
 }
 
@@ -227,7 +233,7 @@ impl DecodeScratch {
             shared_g: UnifiedBuf::alloc(MOE_INTER),
             shared_u: UnifiedBuf::alloc(MOE_INTER),
             shared_out: UnifiedBuf::alloc(HIDDEN),
-            logits: UnifiedBuf::alloc(VOCAB_SIZE),
+            logits: GpuBuf::alloc(VOCAB_SIZE),
             out_tok: UnifiedBuf::alloc(1),
         }
     }
@@ -285,6 +291,7 @@ pub unsafe fn launch_argmax(
 pub enum MatWeight {
     Bf16(*mut c_void),
     Fp8 { w: *mut c_void, scales: *mut c_void },
+    G4 { w: *mut c_void, scales: *mut c_void },
     Nvfp4 { packed: *mut c_void, scales: *mut c_void, ts: f32 },
 }
 
@@ -313,6 +320,25 @@ pub unsafe fn launch_mat_gemv(
                 (&mut pk as *mut c_int) as *mut c_void,
             ];
             k.bf16_gemv.launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut args);
+        }
+        MatWeight::G4 { mut w, mut scales } => {
+            let mut nblk = (k_dim / 256) as c_int;
+            let mut ph = k.h256_m1_f16.as_ptr();
+            let mut ah: [*mut c_void; 3] = [
+                (&mut px as *mut *mut c_void) as *mut c_void,
+                (&mut ph as *mut *mut c_void) as *mut c_void,
+                (&mut nblk as *mut c_int) as *mut c_void,
+            ];
+            k.fwht256_f32_to_f16.launch((nblk as u32, 1, 1), (32, 1, 1), 0, stream, &mut ah);
+            let mut ag: [*mut c_void; 6] = [
+                (&mut w as *mut *mut c_void) as *mut c_void,
+                (&mut scales as *mut *mut c_void) as *mut c_void,
+                (&mut ph as *mut *mut c_void) as *mut c_void,
+                (&mut py as *mut *mut c_void) as *mut c_void,
+                (&mut pn as *mut c_int) as *mut c_void,
+                (&mut pk as *mut c_int) as *mut c_void,
+            ];
+            k.g4_wave32_fdot2_m1.launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut ag);
         }
         MatWeight::Fp8 { mut w, mut scales } => {
             let mut args: [*mut c_void; 6] = [
@@ -352,6 +378,9 @@ pub struct HcWeights {
     pub inject: MatWeight,       // [4, 8192]
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MoeFmt { Nvfp4, G3, G4 }
+
 pub struct MoeWeights {
     pub router: *mut c_void,     // [256, 2048] BF16
     pub g_p: *mut c_void,        // [256, 512, 1024] u8
@@ -367,6 +396,8 @@ pub struct MoeWeights {
     pub shared_up: MatWeight,    // [512, 2048]
     pub shared_down: MatWeight,  // [2048, 512]
     pub shared_gate_w: *mut c_void, // [2048] f32
+    pub gu_fmt: MoeFmt,
+    pub dn_fmt: MoeFmt,
 }
 
 pub enum AttnWeights {
@@ -421,6 +452,8 @@ pub struct Qwen4HipEngine {
     pub final_hc_up: MatWeight,
     pub lm_head: MatWeight,
     pub embed_bf16: *const u16,         // [VOCAB_SIZE, HIDDEN] in UnifiedBuf
+    pub ple: Option<super::ple::PleLayer1>,
+    pub repacked_g3_bufs: Vec<GpuBuf<u8>>,
 }
 
 impl Qwen4HipEngine {
@@ -431,6 +464,7 @@ impl Qwen4HipEngine {
         self.d_pos.as_mut_slice()[0] = pos as i32;
 
         // Zero-copy token embedding -> replicate across 4 Hyper-Connection streams
+        if let Some(ple) = self.ple.as_mut() { ple.fill_ple_vecs(&[token_id], true); }
         let emb_row = std::slice::from_raw_parts(
             self.embed_bf16.add((token_id as usize) * HIDDEN),
             HIDDEN,
@@ -466,7 +500,13 @@ impl Qwen4HipEngine {
         let qsa_q_ptr = self.qsa_qg_buf.as_ptr();
         let qsa_g_ptr = (qsa_q_ptr as *mut f32).add(4096) as *mut c_void;
 
-        for layer in &self.layers {
+        for (lidx, layer) in self.layers.iter().enumerate() {
+            if lidx == 1 {
+                if let Some(ple) = self.ple.as_ref() {
+                    ple.apply_layer1(&self.k, None, &self.stream, self.scratch.h_stream.as_ptr(), self.scratch.block_out.as_ptr(), self.scratch.inj.as_ptr(), 1);
+                    has_prev = 0;
+                }
+            }
             self.run_hc(&layer.attn_hc, has_prev);
             has_prev = 1;
 
@@ -735,6 +775,12 @@ impl MatWeight {
             return Ok(MatWeight::Nvfp4 { packed: p, scales: s, ts });
         }
         if let (Some(w), Some(s)) = (
+            pack.ptr(&format!("{key}.g4_w")),
+            pack.ptr(&format!("{key}.g4_s")),
+        ) {
+            return Ok(MatWeight::G4 { w, scales: s });
+        }
+        if let (Some(w), Some(s)) = (
             pack.ptr(&format!("{key}.fp8_w")),
             pack.ptr(&format!("{key}.fp8_s")),
         ) {
@@ -825,23 +871,72 @@ impl Qwen4HipEngine {
                 }
             };
 
+            let (gu_fmt, g_p, g_s, g_ts, u_p, u_s, u_ts) = if pack.ptr(&format!("L{l}.moe.g_g4w")).is_some() {
+                (MoeFmt::G4, req(&format!("L{l}.moe.g_g4w"))?, req(&format!("L{l}.moe.g_g4s"))?, std::ptr::null_mut(),
+                 req(&format!("L{l}.moe.u_g4w"))?, req(&format!("L{l}.moe.u_g4s"))?, std::ptr::null_mut())
+            } else if pack.ptr(&format!("L{l}.moe.g_g3w")).is_some() {
+                (MoeFmt::G3, req(&format!("L{l}.moe.g_g3w"))?, req(&format!("L{l}.moe.g_g3s"))?, std::ptr::null_mut(),
+                 req(&format!("L{l}.moe.u_g3w"))?, req(&format!("L{l}.moe.u_g3s"))?, std::ptr::null_mut())
+            } else {
+                (MoeFmt::Nvfp4, req(&format!("L{l}.moe.g_p"))?, req(&format!("L{l}.moe.g_s"))?, req(&format!("L{l}.moe.g_ts"))?,
+                 req(&format!("L{l}.moe.u_p"))?, req(&format!("L{l}.moe.u_s"))?, req(&format!("L{l}.moe.u_ts"))?)
+            };
+            let (dn_fmt, d_p, d_s, d_ts) = if pack.ptr(&format!("L{l}.moe.d_g4w")).is_some() {
+                (MoeFmt::G4, req(&format!("L{l}.moe.d_g4w"))?, req(&format!("L{l}.moe.d_g4s"))?, std::ptr::null_mut())
+            } else if pack.ptr(&format!("L{l}.moe.d_g3w")).is_some() {
+                (MoeFmt::G3, req(&format!("L{l}.moe.d_g3w"))?, req(&format!("L{l}.moe.d_g3s"))?, std::ptr::null_mut())
+            } else {
+                (MoeFmt::Nvfp4, req(&format!("L{l}.moe.d_p"))?, req(&format!("L{l}.moe.d_s"))?, req(&format!("L{l}.moe.d_ts"))?)
+            };
             let moe = MoeWeights {
                 router: req(&format!("{pfx}.mlp.gate.weight"))?,
-                g_p: req(&format!("L{l}.moe.g_p"))?,
-                g_s: req(&format!("L{l}.moe.g_s"))?,
-                g_ts: req(&format!("L{l}.moe.g_ts"))?,
-                u_p: req(&format!("L{l}.moe.u_p"))?,
-                u_s: req(&format!("L{l}.moe.u_s"))?,
-                u_ts: req(&format!("L{l}.moe.u_ts"))?,
-                d_p: req(&format!("L{l}.moe.d_p"))?,
-                d_s: req(&format!("L{l}.moe.d_s"))?,
-                d_ts: req(&format!("L{l}.moe.d_ts"))?,
+                g_p, g_s, g_ts, u_p, u_s, u_ts, d_p, d_s, d_ts,
                 shared_gate: MatWeight::from_pack(pack, &format!("{pfx}.mlp.shared_expert.gate_proj.weight"))?,
                 shared_up: MatWeight::from_pack(pack, &format!("{pfx}.mlp.shared_expert.up_proj.weight"))?,
                 shared_down: MatWeight::from_pack(pack, &format!("{pfx}.mlp.shared_expert.down_proj.weight"))?,
                 shared_gate_w: f32_ptr(&format!("{pfx}.mlp.shared_expert_gate.weight"))?,
+                gu_fmt, dn_fmt,
             };
             layers.push(LayerWeights { attn_hc, attn, mlp_hc, moe });
+        }
+
+        let mut repacked_g3_bufs: Vec<GpuBuf<u8>> = Vec::new();
+        if std::env::var("REPACK_MOE_DN_G3").is_ok() {
+            let repack_fn = module.get_fn("repack_g4_to_g3_moe_dn");
+            let n_rows = NUM_EXPERTS * HIDDEN;
+            let mut n_repacked = 0usize;
+            for l in 2..(NUM_LAYERS - 2) {
+                let moe = &mut layers[l].moe;
+                if matches!(moe.dn_fmt, MoeFmt::G4) && matches!(moe.gu_fmt, MoeFmt::G3) {
+                    let w3 = GpuBuf::<u8>::alloc(n_rows * 12 * 16);
+                    let s3 = GpuBuf::<u8>::alloc(n_rows * 4 * 2);
+                    let mut pw4 = moe.d_p;
+                    let mut ps4 = moe.d_s;
+                    let mut pw3 = w3.as_ptr();
+                    let mut ps3 = s3.as_ptr();
+                    let mut pn: c_int = n_rows as c_int;
+                    let mut args: [*mut c_void; 5] = [
+                        (&mut pw4 as *mut *mut c_void) as *mut c_void,
+                        (&mut ps4 as *mut *mut c_void) as *mut c_void,
+                        (&mut pw3 as *mut *mut c_void) as *mut c_void,
+                        (&mut ps3 as *mut *mut c_void) as *mut c_void,
+                        (&mut pn as *mut c_int) as *mut c_void,
+                    ];
+                    unsafe {
+                        repack_fn.launch((((n_rows + 63) / 64) as u32, 1, 1), (256, 1, 1), 0, &stream, &mut args);
+                    }
+                    moe.dn_fmt = MoeFmt::G3;
+                    moe.d_p = pw3;
+                    moe.d_s = ps3;
+                    repacked_g3_bufs.push(w3);
+                    repacked_g3_bufs.push(s3);
+                    n_repacked += 1;
+                }
+            }
+            if n_repacked > 0 {
+                stream.sync();
+                eprintln!("[qwen4-hip] REPACK_MOE_DN_G3: repacked {n_repacked} layers (L2..L37) moe.d G4->G3 on GPU");
+            }
         }
 
         let final_hc_norm = f32_ptr("model.language_model.hyper_connection_mixer.hc_norm.weight")?;
@@ -854,6 +949,8 @@ impl Qwen4HipEngine {
             module, k, stream, rope, slot, scratch, hc_lowrank, hc_gate, router_logits,
             qkvzab_buf, qsa_qg_buf, d_pos, decode_graph: None,
             layers, final_hc_norm, final_hc_down, final_hc_up, lm_head, embed_bf16,
+            ple: None,
+            repacked_g3_bufs,
         })
     }
 }
@@ -903,6 +1000,7 @@ impl Qwen4HipEngine {
     pub unsafe fn profile_step(&mut self, token_id: u32) {
         use super::HipEvent;
         self.d_pos.as_mut_slice()[0] = self.slot.pos as i32;
+        if let Some(ple) = self.ple.as_mut() { ple.fill_ple_vecs(&[token_id], true); }
         let emb_row = std::slice::from_raw_parts(
             self.embed_bf16.add((token_id as usize) * HIDDEN),
             HIDDEN,

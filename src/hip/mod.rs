@@ -3,8 +3,13 @@
 
 #![allow(dead_code)]
 
+pub mod blaslt;
+pub mod dflash;
+pub mod mtp;
 pub mod engine;
+pub mod fast_ops;
 pub mod pack;
+pub mod ple;
 pub mod weights;
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
@@ -24,14 +29,17 @@ extern "C" {
 
     fn hipMalloc(ptr: *mut *mut c_void, size: usize) -> c_int;
     fn hipFree(ptr: *mut c_void) -> c_int;
+    fn hipMemset(dst: *mut c_void, val: c_int, size_bytes: usize) -> c_int;
     fn hipHostMalloc(ptr: *mut *mut c_void, size: usize, flags: c_uint) -> c_int;
     fn hipHostFree(ptr: *mut c_void) -> c_int;
     fn hipMemcpy(dst: *mut c_void, src: *const c_void, size: usize, kind: c_int) -> c_int;
+    fn hipMemcpyAsync(dst: *mut c_void, src: *const c_void, size: usize, kind: c_int, stream: *mut c_void) -> c_int;
     fn hipMemsetAsync(dst: *mut c_void, value: c_int, size: usize, stream: *mut c_void) -> c_int;
 
     fn hipStreamCreate(stream: *mut *mut c_void) -> c_int;
     fn hipStreamDestroy(stream: *mut c_void) -> c_int;
     fn hipStreamSynchronize(stream: *mut c_void) -> c_int;
+    fn hipStreamWaitEvent(stream: *mut c_void, event: *mut c_void, flags: c_uint) -> c_int;
 
     fn hipEventCreate(event: *mut *mut c_void) -> c_int;
     fn hipEventDestroy(event: *mut c_void) -> c_int;
@@ -124,6 +132,11 @@ impl<T> GpuBuf<T> {
         buf
     }
 
+    pub fn zero(&self) {
+        let bytes = self.len * std::mem::size_of::<T>();
+        if bytes > 0 { hip_check(unsafe { hipMemset(self.ptr, 0, bytes) }, "hipMemset"); }
+    }
+
     pub fn copy_from_host(&self, src: &[T]) {
         assert_eq!(src.len(), self.len);
         let bytes = self.len * std::mem::size_of::<T>();
@@ -183,6 +196,14 @@ impl HipStream {
 
     pub fn sync(&self) {
         hip_check(unsafe { hipStreamSynchronize(self.raw) }, "hipStreamSynchronize");
+    }
+
+    pub fn wait_event(&self, ev: &HipEvent) {
+        hip_check(unsafe { hipStreamWaitEvent(self.raw, ev.raw, 0) }, "hipStreamWaitEvent");
+    }
+
+    pub unsafe fn memcpy_d2d_async(&self, dst: *mut c_void, src: *const c_void, bytes: usize) {
+        hip_check(hipMemcpyAsync(dst, src, bytes, HIP_MEMCPY_DEVICE_TO_DEVICE, self.raw), "hipMemcpyAsync D2D");
     }
 
     pub fn begin_capture(&self) {
@@ -387,3 +408,5 @@ impl<T> Drop for UnifiedBuf<T> {
         }
     }
 }
+
+pub mod openai;
