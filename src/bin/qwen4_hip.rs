@@ -822,12 +822,13 @@ fn main() {
             "--serve" => { i += 1; serve_port = Some(args[i].parse().unwrap_or(8732)); }
             "--no-spec" | "--no-dflash" => { use_spec = false; }
             "--bench-prefill" => { i += 1; bench_prefill = Some(args[i].parse().unwrap_or(1024)); }
+            "-h" | "--help" => { q4h_path.clear(); break; }
             _ => {}
         }
         i += 1;
     }
     if q4h_path.is_empty() {
-        eprintln!("Usage: qwen4-hip --q4h <model.q4h> [--dflash <dflash.q4h>] [--no-dflash] [--prompt \"...\"] [--tokens 64] [--serve 8732]");
+        eprintln!("Usage: qwen4_hip --q4h <model.q4h> [--mtp <mtp.q4h>] [--tokenizer <tiktoken.model>] [--max-seq 131072] [--slots 4] [--serve 8732] [--prompt \"...\"] [--tokens 64] [--no-spec]");
         std::process::exit(1);
     }
 
