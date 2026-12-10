@@ -21,6 +21,7 @@ static int *g_bf_arg_i = nullptr;
 static int *g_tk_ids = nullptr;
 static float *g_tk_vals = nullptr;
 static int g_force_sk1 = 0;
+static int g_hw_no_cluster = 0;
 static int g_qmm_ready = 0;
 
 static __global__ void __launch_bounds__(256)
@@ -124,7 +125,7 @@ static int a4_launch(const float *X, const void *w, const void *scales, const vo
     const uint32_t *wptr = reinterpret_cast<const uint32_t *>(w) + (size_t)tile0 * (size_t)kg * 512;
     const __nv_bfloat16 *sptr = reinterpret_cast<const __nv_bfloat16 *>(scales) + wcol;
     const __nv_bfloat16 *bptr = reinterpret_cast<const __nv_bfloat16 *>(biases) + wcol;
-    int sk = g_force_sk1 ? 1 : split_k(ncols, K);
+    int sk = (g_force_sk1 || g_hw_no_cluster) ? 1 : split_k(ncols, K);
     int tiles = (ncols + 63) / 64;
     int rows_t = (M + 15) / 16;
     int clusters = rows_t * tiles;
@@ -143,9 +144,13 @@ static int a4_launch(const float *X, const void *w, const void *scales, const vo
 
     cudaError_t e = launch_group(g_xbf, g_xs, parts, M, K, rows_t, sk, clusters);
     if (e != cudaSuccess && sk > 1) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(cudaStreamPerThread, &cap_st);
         std::fprintf(stderr, "QMM cluster %s sk %d n %d k %d; retry sk=1\n", cudaGetErrorString(e), sk, ncols, K);
         cudaGetLastError();
-        g_force_sk1 = 1;
+        if (cap_st == cudaStreamCaptureStatusNone) {
+            g_hw_no_cluster = 1;
+        }
         parts.p[0].sk = 1;
         e = launch_group(g_xbf, g_xs, parts, M, K, rows_t, 1, clusters);
     }

@@ -733,7 +733,8 @@ static void step_batch_exec(
         } else if (s->state == 0) {
             s->state = 1;
             step_device(p, pos_start, M, do_lm);
-        } else if (s->state == 1) {
+        } else if (s->state == 1 || s->state == 4) {
+            const int retry_sk1 = (s->state == 4);
             CHECK_CUDA(cudaStreamSynchronize(cudaStreamPerThread));
             cudaError_t be = cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeGlobal);
             if (be != cudaSuccess) {
@@ -741,20 +742,33 @@ static void step_batch_exec(
                 s->state = 3;
                 step_device(p, pos_start, M, do_lm);
             } else {
+                const int prev_sk1 = a4_get_force_sk1();
+                if (retry_sk1) a4_set_force_sk1(1);
                 step_device(p, pos_start, M, do_lm);
                 cudaGraph_t g = nullptr;
                 cudaError_t ee = cudaStreamEndCapture(cudaStreamPerThread, &g);
-                if (ee != cudaSuccess) {
-                    fprintf(stderr, "GRAPH_FALLBACK end M=%d lm=%d reg=%d %s\n", M, do_lm, regime, cudaGetErrorString(ee));
+                if (retry_sk1) a4_set_force_sk1(prev_sk1);
+                if (ee != cudaSuccess || !g) {
+                    if (g) cudaGraphDestroy(g);
                     cudaGetLastError();
-                    s->state = 3;
+                    if (!retry_sk1) {
+                        s->state = 4;
+                    } else {
+                        fprintf(stderr, "GRAPH_FALLBACK end M=%d lm=%d reg=%d %s\n", M, do_lm, regime, cudaGetErrorString(ee));
+                        s->state = 3;
+                    }
                     step_device(p, pos_start, M, do_lm);
                 } else {
                     cudaError_t ie = cudaGraphInstantiate(&s->exec, g, nullptr, nullptr, 0);
                     cudaGraphDestroy(g);
                     if (ie != cudaSuccess) {
-                        fprintf(stderr, "GRAPH_FALLBACK inst %s\n", cudaGetErrorString(ie));
-                        s->state = 3;
+                        cudaGetLastError();
+                        if (!retry_sk1) {
+                            s->state = 4;
+                        } else {
+                            fprintf(stderr, "GRAPH_FALLBACK inst %s\n", cudaGetErrorString(ie));
+                            s->state = 3;
+                        }
                         step_device(p, pos_start, M, do_lm);
                     } else {
                         s->state = 2;
@@ -2952,7 +2966,8 @@ static void launch_multi_spec_core_ex(
         } else if (s->state == 0) {
             s->state = 1;
             step_multi_spec_device(p, slot_ids, pos_arr, B, K, regime, want_logits);
-        } else if (s->state == 1) {
+        } else if (s->state == 1 || s->state == 4) {
+            const int retry_sk1 = (s->state == 4);
             CHECK_CUDA(cudaStreamSynchronize(cudaStreamPerThread));
             cudaError_t be = cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeGlobal);
             if (be != cudaSuccess) {
@@ -2961,35 +2976,34 @@ static void launch_multi_spec_core_ex(
                 s->state = 3;
                 step_multi_spec_device(p, slot_ids, pos_arr, B, K, regime, want_logits);
             } else {
+                const int prev_sk1 = a4_get_force_sk1();
+                if (retry_sk1) a4_set_force_sk1(1);
                 step_multi_spec_device(p, slot_ids, pos_arr, B, K, regime, want_logits);
                 cudaGraph_t g = nullptr;
                 cudaError_t ee = cudaStreamEndCapture(cudaStreamPerThread, &g);
+                if (retry_sk1) a4_set_force_sk1(prev_sk1);
                 if (ee != cudaSuccess || !g) {
                     if (g) cudaGraphDestroy(g);
                     cudaGetLastError();
-                    if (!a4_get_force_sk1()) {
-                        a4_set_force_sk1(1);
-                        s->state = 1;
-                        step_multi_spec_device(p, slot_ids, pos_arr, B, K, regime, want_logits);
+                    if (!retry_sk1) {
+                        s->state = 4;
                     } else {
                         fprintf(stderr, "GRAPH_FALLBACK ms end B=%d K=%d reg=%d %s\n", B, K, regime, cudaGetErrorString(ee));
                         s->state = 3;
-                        step_multi_spec_device(p, slot_ids, pos_arr, B, K, regime, want_logits);
                     }
+                    step_multi_spec_device(p, slot_ids, pos_arr, B, K, regime, want_logits);
                 } else {
                     cudaError_t ie = cudaGraphInstantiate(&s->exec, g, nullptr, nullptr, 0);
                     cudaGraphDestroy(g);
                     if (ie != cudaSuccess) {
                         cudaGetLastError();
-                        if (!a4_get_force_sk1()) {
-                            a4_set_force_sk1(1);
-                            s->state = 1;
-                            step_multi_spec_device(p, slot_ids, pos_arr, B, K, regime, want_logits);
+                        if (!retry_sk1) {
+                            s->state = 4;
                         } else {
                             fprintf(stderr, "GRAPH_FALLBACK ms inst B=%d K=%d reg=%d %s\n", B, K, regime, cudaGetErrorString(ie));
                             s->state = 3;
-                            step_multi_spec_device(p, slot_ids, pos_arr, B, K, regime, want_logits);
                         }
+                        step_multi_spec_device(p, slot_ids, pos_arr, B, K, regime, want_logits);
                     } else {
                         s->state = 2;
                         fprintf(stderr, "GRAPH_CAPTURE ms B %d K %d reg %d wl %d\n", B, K, regime, want_logits);
@@ -3186,7 +3200,8 @@ static int dflash_batch_round_ex(
             s->state = 1;
             int rc = run_round();
             if (rc) return 20 + rc;
-        } else if (s->state == 1) {
+        } else if (s->state == 1 || s->state == 4) {
+            const int retry_sk1 = (s->state == 4);
             CHECK_CUDA(cudaStreamSynchronize(cudaStreamPerThread));
             cudaError_t be = cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeGlobal);
             if (be != cudaSuccess) {
@@ -3196,39 +3211,36 @@ static int dflash_batch_round_ex(
                 int rc = run_round();
                 if (rc) return 20 + rc;
             } else {
+                const int prev_sk1 = a4_get_force_sk1();
+                if (retry_sk1) a4_set_force_sk1(1);
                 int rc = run_round();
                 cudaGraph_t g = nullptr;
                 cudaError_t ee = cudaStreamEndCapture(cudaStreamPerThread, &g);
+                if (retry_sk1) a4_set_force_sk1(prev_sk1);
                 if (rc || ee != cudaSuccess || !g) {
                     if (g) cudaGraphDestroy(g);
                     cudaGetLastError();
-                    if (!a4_get_force_sk1()) {
-                        a4_set_force_sk1(1);
-                        s->state = 1;
-                        int rc2 = run_round();
-                        if (rc2) return 20 + rc2;
+                    if (!retry_sk1) {
+                        s->state = 4;
                     } else {
                         fprintf(stderr, "GRAPH_FALLBACK round end B=%d reg=%d %s\n", B, regime, cudaGetErrorString(ee));
                         s->state = 3;
-                        int rc2 = run_round();
-                        if (rc2) return 20 + rc2;
                     }
+                    int rc2 = run_round();
+                    if (rc2) return 20 + rc2;
                 } else {
                     cudaError_t ie = cudaGraphInstantiate(&s->exec, g, nullptr, nullptr, 0);
                     cudaGraphDestroy(g);
                     if (ie != cudaSuccess) {
                         cudaGetLastError();
-                        if (!a4_get_force_sk1()) {
-                            a4_set_force_sk1(1);
-                            s->state = 1;
-                            int rc2 = run_round();
-                            if (rc2) return 20 + rc2;
+                        if (!retry_sk1) {
+                            s->state = 4;
                         } else {
                             fprintf(stderr, "GRAPH_FALLBACK round inst B=%d reg=%d %s\n", B, regime, cudaGetErrorString(ie));
                             s->state = 3;
-                            int rc2 = run_round();
-                            if (rc2) return 20 + rc2;
                         }
+                        int rc2 = run_round();
+                        if (rc2) return 20 + rc2;
                     } else {
                         s->state = 2;
                         fprintf(stderr, "GRAPH_CAPTURE round B %d reg %d wl %d\n", B, regime, want_logits);

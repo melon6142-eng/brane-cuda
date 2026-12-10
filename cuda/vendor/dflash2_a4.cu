@@ -1944,7 +1944,8 @@ static int draft_batch_gpu(int B) {
             if (draft_tail_batch(B)) return 1;
             return 0;
         }
-        if (g_draft_b_gstate[B] == 1) {
+        if (g_draft_b_gstate[B] == 1 || g_draft_b_gstate[B] == 4) {
+            const int retry_sk1 = (g_draft_b_gstate[B] == 4);
             CK(cudaStreamSynchronize(cudaStreamPerThread));
             cudaError_t be = cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeGlobal);
             if (be != cudaSuccess) {
@@ -1952,16 +1953,18 @@ static int draft_batch_gpu(int B) {
                 cudaGetLastError();
                 g_draft_b_gstate[B] = 3;
             } else {
+                const int prev_sk1 = a4_get_force_sk1();
+                if (retry_sk1) a4_set_force_sk1(1);
                 int rc = draft_body_batch(B);
                 if (!rc) rc = draft_tail_batch(B);
                 cudaGraph_t g = nullptr;
                 cudaError_t ee = cudaStreamEndCapture(cudaStreamPerThread, &g);
+                if (retry_sk1) a4_set_force_sk1(prev_sk1);
                 if (rc || ee != cudaSuccess || !g) {
                     if (g) cudaGraphDestroy(g);
                     cudaGetLastError();
-                    if (!a4_get_force_sk1()) {
-                        a4_set_force_sk1(1);
-                        g_draft_b_gstate[B] = 1;
+                    if (!retry_sk1) {
+                        g_draft_b_gstate[B] = 4;
                     } else {
                         fprintf(stderr, "GRAPH_FALLBACK draft_batch B %d end %s\n", B, cudaGetErrorString(ee));
                         g_draft_b_gstate[B] = 3;
@@ -1971,9 +1974,8 @@ static int draft_batch_gpu(int B) {
                     cudaGraphDestroy(g);
                     if (ie != cudaSuccess) {
                         cudaGetLastError();
-                        if (!a4_get_force_sk1()) {
-                            a4_set_force_sk1(1);
-                            g_draft_b_gstate[B] = 1;
+                        if (!retry_sk1) {
+                            g_draft_b_gstate[B] = 4;
                         } else {
                             fprintf(stderr, "GRAPH_FALLBACK draft_batch B %d inst %s\n", B, cudaGetErrorString(ie));
                             g_draft_b_gstate[B] = 3;
@@ -2006,7 +2008,8 @@ static int draft_gpu(int nctx) {
             if (draft_tail()) return 1;
             return 0;
         }
-        if (g_draft_gstate == 1) {
+        if (g_draft_gstate == 1 || g_draft_gstate == 4) {
+            const int retry_sk1 = (g_draft_gstate == 4);
             CK(cudaStreamSynchronize(cudaStreamPerThread));
             cudaError_t be = cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeGlobal);
             if (be != cudaSuccess) {
@@ -2014,16 +2017,18 @@ static int draft_gpu(int nctx) {
                 cudaGetLastError();
                 g_draft_gstate = 3;
             } else {
+                const int prev_sk1 = a4_get_force_sk1();
+                if (retry_sk1) a4_set_force_sk1(1);
                 int rc = draft_body(false, nullptr);
                 if (!rc) rc = draft_tail();
                 cudaGraph_t g = nullptr;
                 cudaError_t ee = cudaStreamEndCapture(cudaStreamPerThread, &g);
+                if (retry_sk1) a4_set_force_sk1(prev_sk1);
                 if (rc || ee != cudaSuccess || !g) {
                     if (g) cudaGraphDestroy(g);
                     cudaGetLastError();
-                    if (!a4_get_force_sk1()) {
-                        a4_set_force_sk1(1);
-                        g_draft_gstate = 1;
+                    if (!retry_sk1) {
+                        g_draft_gstate = 4;
                     } else {
                         fprintf(stderr, "GRAPH_FALLBACK draft end %s\n", cudaGetErrorString(ee));
                         g_draft_gstate = 3;
@@ -2033,9 +2038,8 @@ static int draft_gpu(int nctx) {
                     cudaGraphDestroy(g);
                     if (ie != cudaSuccess) {
                         cudaGetLastError();
-                        if (!a4_get_force_sk1()) {
-                            a4_set_force_sk1(1);
-                            g_draft_gstate = 1;
+                        if (!retry_sk1) {
+                            g_draft_gstate = 4;
                         } else {
                             fprintf(stderr, "GRAPH_FALLBACK draft inst %s\n", cudaGetErrorString(ie));
                             g_draft_gstate = 3;
@@ -2431,7 +2435,8 @@ extern "C" int dfa4_extend_batch_dev(int total_n, const int *row_slots, const in
             g_ext_gstate[bucket] = 1;
             return extend_batch_body(M_pad);
         }
-        if (g_ext_gstate[bucket] == 1) {
+        if (g_ext_gstate[bucket] == 1 || g_ext_gstate[bucket] == 4) {
+            const int retry_sk1 = (g_ext_gstate[bucket] == 4);
             CK(cudaStreamSynchronize(cudaStreamPerThread));
             cudaError_t be = cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeGlobal);
             if (be != cudaSuccess) {
@@ -2439,15 +2444,17 @@ extern "C" int dfa4_extend_batch_dev(int total_n, const int *row_slots, const in
                 cudaGetLastError();
                 g_ext_gstate[bucket] = 3;
             } else {
+                const int prev_sk1 = a4_get_force_sk1();
+                if (retry_sk1) a4_set_force_sk1(1);
                 int rc = extend_batch_body(M_pad);
                 cudaGraph_t g = nullptr;
                 cudaError_t ee = cudaStreamEndCapture(cudaStreamPerThread, &g);
+                if (retry_sk1) a4_set_force_sk1(prev_sk1);
                 if (rc || ee != cudaSuccess || !g) {
                     if (g) cudaGraphDestroy(g);
                     cudaGetLastError();
-                    if (!a4_get_force_sk1()) {
-                        a4_set_force_sk1(1);
-                        g_ext_gstate[bucket] = 1;
+                    if (!retry_sk1) {
+                        g_ext_gstate[bucket] = 4;
                     } else {
                         fprintf(stderr, "GRAPH_FALLBACK ext_batch M %d end %s\n", M_pad, cudaGetErrorString(ee));
                         g_ext_gstate[bucket] = 3;
@@ -2457,9 +2464,8 @@ extern "C" int dfa4_extend_batch_dev(int total_n, const int *row_slots, const in
                     cudaGraphDestroy(g);
                     if (ie != cudaSuccess) {
                         cudaGetLastError();
-                        if (!a4_get_force_sk1()) {
-                            a4_set_force_sk1(1);
-                            g_ext_gstate[bucket] = 1;
+                        if (!retry_sk1) {
+                            g_ext_gstate[bucket] = 4;
                         } else {
                             fprintf(stderr, "GRAPH_FALLBACK ext_batch M %d inst %s\n", M_pad, cudaGetErrorString(ie));
                             g_ext_gstate[bucket] = 3;
