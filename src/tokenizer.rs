@@ -556,13 +556,22 @@ mod tests {
     use super::*;
 
     fn tok() -> Tokenizer {
-        Tokenizer::load(MODEL_PATH).expect("load tiktoken")
+        let mp = std::env::var("QWEN4_MODEL_DIR")
+            .map(|d| format!("{d}/tiktoken.model"))
+            .unwrap_or_else(|_| {
+                if Path::new(MODEL_PATH).exists() {
+                    MODEL_PATH.to_string()
+                } else {
+                    format!("{}/models/Qwen4-35B-A3B-NVFP4/tiktoken.model", std::env::var("HOME").unwrap_or_default())
+                }
+            });
+        Tokenizer::load(mp).expect("load tiktoken")
     }
 
     #[test]
     fn decode_matches_autotokenizer_and_encode_is_measured() {
         let tok = tok();
-        let raw = fs::read_to_string(EXPECTED_PATH).expect("expected tsv from AutoTokenizer");
+        let raw = fs::read_to_string(if Path::new(EXPECTED_PATH).exists() { EXPECTED_PATH } else { "tests/tok_expected.tsv" }).expect("expected tsv from AutoTokenizer");
         let mut encode_ok = 0usize;
         let mut encode_n = 0usize;
         let mut mismatches = Vec::new();

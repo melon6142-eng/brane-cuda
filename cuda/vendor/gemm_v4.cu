@@ -383,7 +383,7 @@ static int lt_run(const void* a, const void* b, void* y) {
 
 extern "C" int qwen4_dense_bf16_mnk(const float* x, const unsigned short* w, float* y, int M, int N, int K) {
     if (M < 1 || M > 8192 || N < 1 || K < 16) return 1;
-    if (M < 64) {
+    if (M <= 64) {
         bf16_mnk_kernel<<<dim3((N + 15) / 16, (M + 31) / 32), 32, 0, cudaStreamPerThread>>>(x, reinterpret_cast<const __nv_bfloat16*>(w), y, M, N, K);
         return (int)cudaGetLastError();
     }
@@ -514,7 +514,7 @@ static int launch_scale_outer(float* y, const float* as, const float* bs, int M,
 extern "C" int qwen4_dense_fp8_mnk(
     const float* x, const unsigned char* w, const float* scale, float* y, int M, int N, int K) {
     if (M < 1 || M > 8192 || N < 1 || K < 16 || (K & 15)) return 1;
-    if (M < 64) {
+    if (M <= 64) {
         fp8_mnk_kernel<<<dim3((N + 15) / 16, (M + 31) / 32), 32, 0, cudaStreamPerThread>>>(x, w, scale, y, M, N, K);
         return (int)cudaGetLastError();
     }

@@ -27,6 +27,8 @@ struct TfLayer {
 
 static TfLayer g_layer[40];
 static int *g_counts;
+static int *g_blk_counts;
+static int *g_blk_offs;
 static int *g_items;
 static int *g_cursor;
 static int *g_members;
@@ -61,6 +63,8 @@ static int g_hp_ready;
 static int tf_moe_buf(void) {
     if (g_moe_buf) return 0;
     if (cudaMalloc(&g_counts, kE * sizeof(int)) != cudaSuccess) return 1;
+    if (cudaMalloc(&g_blk_counts, 32 * kE * sizeof(int)) != cudaSuccess) return 1;
+    if (cudaMalloc(&g_blk_offs, 32 * kE * sizeof(int)) != cudaSuccess) return 1;
     if (cudaMalloc(&g_items, 4096 * 3 * sizeof(int)) != cudaSuccess) return 1;
     if (cudaMalloc(&g_cursor, kE * sizeof(int)) != cudaSuccess) return 1;
     if (cudaMalloc(&g_members, (size_t)kMaxM * kTop * sizeof(int)) != cudaSuccess) return 1;
@@ -336,8 +340,117 @@ __global__ void tf_slot_sum_bf(const __nv_bfloat16 *part, const float *w, float 
     y[i] = a;
 }
 
+__global__ void tf_sched_hist32(const int *__restrict__ ids, int *__restrict__ blk_counts, int n) {
+    __shared__ int sc[256];
+    int tid = (int)threadIdx.x;
+    int blk = (int)blockIdx.x;
+    int nblk = (int)gridDim.x;
+    sc[tid] = 0;
+    __syncthreads();
+    int chunk = (n + nblk - 1) / nblk;
+    int start = blk * chunk;
+    int end = start + chunk;
+    if (end > n) end = n;
+    for (int i = start + tid; i < end; i += 256) {
+        int e = ids[i];
+        if ((unsigned)e < 256u) atomicAdd(sc + e, 1);
+    }
+    __syncthreads();
+    blk_counts[blk * 256 + tid] = sc[tid];
+}
+
+__global__ void tf_sched_scan32(const int *__restrict__ blk_counts, int *__restrict__ blk_offs,
+                                int *__restrict__ items, int *__restrict__ nitem, int nblk) {
+    __shared__ int wc[8];
+    __shared__ int wnc[8];
+    __shared__ int wbase_c[8];
+    __shared__ int wbase_nc[8];
+    int tid = (int)threadIdx.x;
+    int wlane = tid & 31;
+    int warp = tid >> 5;
+    int bc[32];
+    int c = 0;
+    for (int b = 0; b < nblk; ++b) {
+        int v = blk_counts[b * 256 + tid];
+        bc[b] = v;
+        c += v;
+    }
+    int nc = (c + 63) >> 6;
+    int c_in = c, nc_in = nc;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        int tc = __shfl_up_sync(0xffffffffu, c_in, d);
+        int tnc = __shfl_up_sync(0xffffffffu, nc_in, d);
+        if (wlane >= d) { c_in += tc; nc_in += tnc; }
+    }
+    if (wlane == 31) { wc[warp] = c_in; wnc[warp] = nc_in; }
+    __syncthreads();
+    if (tid < 8) {
+        int vc = wc[tid], vnc = wnc[tid];
+        int sc_in = vc, snc_in = vnc;
+#pragma unroll
+        for (int d = 1; d < 8; d <<= 1) {
+            int tc = __shfl_up_sync(0xffu, sc_in, d);
+            int tnc = __shfl_up_sync(0xffu, snc_in, d);
+            if (tid >= d) { sc_in += tc; snc_in += tnc; }
+        }
+        wbase_c[tid] = sc_in - vc;
+        wbase_nc[tid] = snc_in - vnc;
+    }
+    __syncthreads();
+    int my_off = wbase_c[warp] + c_in - c;
+    int my_item = wbase_nc[warp] + nc_in - nc;
+    if (tid == 255) *nitem = my_item + nc;
+    int run = my_off;
+    for (int b = 0; b < nblk; ++b) {
+        blk_offs[b * 256 + tid] = run;
+        run += bc[b];
+    }
+    if (c > 0) {
+        int base = my_off, left = c, it = my_item;
+        while (left > 0) {
+            int take = left > 64 ? 64 : left;
+            items[it * 3] = tid;
+            items[it * 3 + 1] = base;
+            items[it * 3 + 2] = take;
+            base += take;
+            left -= take;
+            it++;
+        }
+    }
+}
+
+__global__ void tf_sched_scatter32(const int *__restrict__ ids, const int *__restrict__ blk_offs,
+                                   int *__restrict__ members, int n) {
+    __shared__ int off[256];
+    int tid = (int)threadIdx.x;
+    int blk = (int)blockIdx.x;
+    int nblk = (int)gridDim.x;
+    off[tid] = blk_offs[blk * 256 + tid];
+    __syncthreads();
+    int chunk = (n + nblk - 1) / nblk;
+    int start = blk * chunk;
+    int end = start + chunk;
+    if (end > n) end = n;
+    for (int i = start + tid; i < end; i += 256) {
+        int e = ids[i];
+        if ((unsigned)e < 256u) {
+            int at = atomicAdd(off + e, 1);
+            members[at] = i;
+        }
+    }
+}
+
 static int tf_sched(const int *ids, int M) {
-    tf_sched_one<<<1, 256, 0, cudaStreamPerThread>>>(ids, g_counts, g_items, g_cursor, g_members, g_nitem, M * kTop);
+    int n = M * kTop;
+    if (M >= 512 && g_blk_counts && g_blk_offs) {
+        int nblk = (M >= 2048) ? 32 : 16;
+        tf_sched_hist32<<<nblk, 256, 0, cudaStreamPerThread>>>(ids, g_blk_counts, n);
+        tf_sched_scan32<<<1, 256, 0, cudaStreamPerThread>>>(g_blk_counts, g_blk_offs, g_items, g_nitem, nblk);
+        tf_sched_scatter32<<<nblk, 256, 0, cudaStreamPerThread>>>(ids, g_blk_offs, g_members, n);
+    } else {
+        tf_sched_one<<<1, 256, 0, cudaStreamPerThread>>>(ids, g_counts, g_items, g_cursor, g_members, g_nitem, n);
+    }
     return 0;
 }
 
@@ -404,7 +517,9 @@ __global__ void tf_quant_x_nvfp4_k(
     uint8_t *__restrict__ Xq,
     uint8_t *__restrict__ Xs_blk,
     float *__restrict__ Xs_tok,
-    int R)
+    int R,
+    const float *__restrict__ gatew = nullptr,
+    float *__restrict__ sig_out = nullptr)
 {
     int r = (int)blockIdx.x;
     if (r >= R) return;
@@ -456,6 +571,25 @@ __global__ void tf_quant_x_nvfp4_k(
     u.x = (uint32_t)b_out[0] | ((uint32_t)b_out[1] << 8) | ((uint32_t)b_out[2] << 16) | ((uint32_t)b_out[3] << 24);
     u.y = (uint32_t)b_out[4] | ((uint32_t)b_out[5] << 8) | ((uint32_t)b_out[6] << 16) | ((uint32_t)b_out[7] << 24);
     *reinterpret_cast<uint2 *>(Xq + (size_t)r * (K_BLOCKS * 8) + tid * 8) = u;
+
+    if constexpr (K_BLOCKS == 128) {
+        if (gatew && sig_out) {
+            const float4 *gw4 = reinterpret_cast<const float4 *>(gatew) + tid * 4;
+            float4 g0 = gw4[0], g1 = gw4[1], g2 = gw4[2], g3 = gw4[3];
+            float d = v[0]*g0.x + v[1]*g0.y + v[2]*g0.z + v[3]*g0.w
+                    + v[4]*g1.x + v[5]*g1.y + v[6]*g1.z + v[7]*g1.w
+                    + v[8]*g2.x + v[9]*g2.y + v[10]*g2.z + v[11]*g2.w
+                    + v[12]*g3.x + v[13]*g3.y + v[14]*g3.z + v[15]*g3.w;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) d += __shfl_down_sync(0xffffffffu, d, off);
+            __shared__ float s_dot[4];
+            if (lane == 0) s_dot[warp] = d;
+            __syncthreads();
+            if (tid == 0) {
+                sig_out[r] = s_dot[0] + s_dot[1] + s_dot[2] + s_dot[3];
+            }
+        }
+    }
 }
 
 template <int K_BLOCKS>
@@ -1194,6 +1328,33 @@ extern "C" __global__ void __launch_bounds__(128) fn_attn_fused_nb2(
 }
 
 
+extern "C" int qwen4_tf_moe_shared_bf_gw(
+    int layer, const float *x, const int *ids, const float *topw,
+    const __nv_bfloat16 *shared_bf, const float *sh_as, const float *sh_bs,
+    const float *gatew, float *sig, float *y, int M)
+{
+    if (layer < 0 || layer >= 40 || M < 64 || M > kMaxM || !g_layer[layer].ready || g_moe_w4a4 != 1) return 1;
+    TfLayer *L = &g_layer[layer];
+    tf_sched(ids, M);
+    tf_quant_x_nvfp4_k<kH / 16><<<M, kH / 16, 0, cudaStreamPerThread>>>(x, g_w4_xq, g_w4_xsb, g_w4_xst, M, gatew, sig);
+    int gu_grid = M >= 4096 ? 4096 : (M >= 2048 ? 2048 : 1024);
+    int dn_grid = M >= 4096 ? 8192 : (M >= 2048 ? 4096 : 2048);
+    w4a4_prompt_kernel<2, 3, 8, __nv_bfloat16><<<gu_grid, 256, 0, cudaStreamPerThread>>>(
+        g_w4_xq, g_w4_xsb, g_w4_xst, kTop,
+        reinterpret_cast<const uint4 *>(L->gu), L->scale_gu,
+        kH / 64, kI / 16, g_items, g_nitem, g_members, g_inter, kI);
+    tf_quant_x_nvfp4_bf_k<kI / 16><<<M * kTop, kI / 16, 0, cudaStreamPerThread>>>(
+        g_inter, g_w4_iq, g_w4_isb, g_w4_ist, M * kTop);
+    __nv_bfloat16 *down_bf = reinterpret_cast<__nv_bfloat16 *>(g_down);
+    w4a4_prompt_kernel<1, 0, 8, __nv_bfloat16><<<dn_grid, 256, 0, cudaStreamPerThread>>>(
+        g_w4_iq, g_w4_isb, g_w4_ist, 0,
+        reinterpret_cast<const uint4 *>(L->dn), L->dts,
+        kI / 64, kH / 16, g_items, g_nitem, g_members, down_bf, kH);
+    tf_slot_sum_bf_shared_bf_scaled_f4<<<(M * (kH / 4) + 256 - 1) / 256, 256, 0, cudaStreamPerThread>>>(
+        down_bf, topw, shared_bf, sh_as, sh_bs, sig, y, M, kH);
+    return (int)cudaGetLastError();
+}
+
 extern "C" int qwen4_tf_moe_shared_bf(
     int layer, const float *x, const int *ids, const float *topw,
     const __nv_bfloat16 *shared_bf, const float *sh_as, const float *sh_bs,
@@ -1203,7 +1364,7 @@ extern "C" int qwen4_tf_moe_shared_bf(
     TfLayer *L = &g_layer[layer];
     tf_sched(ids, M);
     tf_quant_x_nvfp4_k<kH / 16><<<M, kH / 16, 0, cudaStreamPerThread>>>(x, g_w4_xq, g_w4_xsb, g_w4_xst, M);
-    int gu_grid = M >= 4096 ? 2048 : (M >= 2048 ? 2048 : 1024);
+    int gu_grid = M >= 4096 ? 4096 : (M >= 2048 ? 2048 : 1024);
     int dn_grid = M >= 4096 ? 8192 : (M >= 2048 ? 4096 : 2048);
     w4a4_prompt_kernel<2, 3, 8, __nv_bfloat16><<<gu_grid, 256, 0, cudaStreamPerThread>>>(
         g_w4_xq, g_w4_xsb, g_w4_xst, kTop,

@@ -7,7 +7,7 @@
    One warp owns one V-row (4 floats per lane). Conv runs one warp per 128-channel group.
 */
 
-static constexpr int kMaxM = 8;
+static constexpr int kMaxM = 16;
 
 __device__ __forceinline__ float core_warp_sum(float v) {
 #pragma unroll
@@ -157,7 +157,7 @@ __global__ void gdn_conv_qk_kernel(Qwen4GdnCoreParams p) {
 }
 
 template <typename S>
-__global__ void __launch_bounds__(128, 8)
+__global__ void __launch_bounds__(128)
 gdn_temporal_kernel_t(Qwen4GdnCoreParams p) {
     const int head = (int)blockIdx.x;
     const int lane = (int)threadIdx.x & 31;
@@ -237,7 +237,7 @@ gdn_temporal_kernel_t(Qwen4GdnCoreParams p) {
 }
 
 template <typename S>
-__global__ void __launch_bounds__(128, 8)
+__global__ void __launch_bounds__(128)
 gdn_replay_all_t(
     void* const* __restrict__ tem_ptrs,
     const float* __restrict__ replay_k,
@@ -418,10 +418,10 @@ __global__ void gdn_conv_qk_multi_kernel(
     const float* b_b = b_in + (size_t)b * K * 32;
     float* conv_state = S.conv_a[g_idx];
     float* snap_conv = S.snap_conv + (size_t)g_idx * 8192 * 3;
-    float* replay_k = S.replay_k + (size_t)g_idx * 8 * 16 * 128;
-    float* replay_v = S.replay_v + (size_t)g_idx * 8 * 32 * 128;
-    float* replay_a = S.replay_a + (size_t)g_idx * 8 * 32;
-    float* replay_b = S.replay_b + (size_t)g_idx * 8 * 32;
+    float* replay_k = S.replay_k + (size_t)g_idx * kMaxM * 16 * 128;
+    float* replay_v = S.replay_v + (size_t)g_idx * kMaxM * 32 * 128;
+    float* replay_a = S.replay_a + (size_t)g_idx * kMaxM * 32;
+    float* replay_b = S.replay_b + (size_t)g_idx * kMaxM * 32;
 
     const int group = (int)blockIdx.x;
     const int lane = (int)threadIdx.x;
@@ -502,7 +502,7 @@ __global__ void gdn_conv_qk_multi_kernel(
 }
 
 template <typename S>
-__global__ void __launch_bounds__(128, 8)
+__global__ void __launch_bounds__(128)
 gdn_temporal_multi_t(
     const Qwen4SlotDevPtrs* __restrict__ slot_table,
     const int* __restrict__ d_slot_ids,
@@ -606,7 +606,7 @@ __global__ void gdn_gate_multi_kernel(
 }
 
 template <typename S>
-__global__ void __launch_bounds__(128, 8)
+__global__ void __launch_bounds__(128)
 gdn_replay_multi_t(
     const Qwen4SlotDevPtrs* __restrict__ slot_table,
     const int* __restrict__ d_slot_ids,

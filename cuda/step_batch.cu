@@ -1562,7 +1562,7 @@ __global__ void capture_spec_multi_k(
     int t = idx / kH;
     int d = idx - t * kH;
     float* dst = tbl[d_slot_ids[b]].spec_tap;
-    dst[((size_t)tap_slot * 8 + t) * kH + d] = src[((size_t)b * K + t) * kH + d];
+    dst[((size_t)tap_slot * 16 + t) * kH + d] = src[((size_t)b * K + t) * kH + d];
 }
 
 __global__ void mean4_spec_multi_k(
@@ -1577,7 +1577,7 @@ __global__ void mean4_spec_multi_k(
     const float* row = h + ((size_t)b * K + t) * kH4;
     float v = 0.25f * (row[d] + row[kH + d] + row[2 * kH + d] + row[3 * kH + d]);
     float* dst = tbl[d_slot_ids[b]].spec_tap;
-    dst[((size_t)tap_slot * 8 + t) * kH + d] = v;
+    dst[((size_t)tap_slot * 16 + t) * kH + d] = v;
 }
 
 __global__ void gather_spec_taps_kernel(const float* __restrict__ spec_tap, float* __restrict__ dst, int n) {
@@ -1588,11 +1588,11 @@ __global__ void gather_spec_taps_kernel(const float* __restrict__ spec_tap, floa
     int rem = idx - t * (5 * kH);
     int s = rem / kH;
     int d = rem - s * kH;
-    dst[idx] = spec_tap[((size_t)s * 8 + t) * kH + d];
+    dst[idx] = spec_tap[((size_t)s * 16 + t) * kH + d];
 }
 
 extern "C" void qwen4_gather_spec_taps_dev(Persist* p, int slot, int n, float* dst) {
-    if (!p || slot < 0 || slot >= 8 || !p->slots[slot].allocated || !p->slots[slot].spec_tap || n <= 0 || !dst) return;
+    if (!p || slot < 0 || slot >= 16 || !p->slots[slot].allocated || !p->slots[slot].spec_tap || n <= 0 || !dst) return;
     int total = n * 5 * kH;
     gather_spec_taps_kernel<<<(total + 255) / 256, 256, 0, cudaStreamPerThread>>>(p->slots[slot].spec_tap, dst, n);
 }
@@ -2873,6 +2873,7 @@ __global__ void gather_round_embed_ple_k(
     const int* __restrict__ prev2_ids,
     int B,
     int K,
+    int draft_stride,
     float* __restrict__ out_emb,
     float* __restrict__ out_ple)
 {
@@ -2882,7 +2883,7 @@ __global__ void gather_round_embed_ple_k(
     int by = (int)blockIdx.y;
     int tid = (int)threadIdx.x;
 
-    int tk = (k == 0 || !draft_toks) ? anchor_ids[b] : draft_toks[b * 7 + (k - 1)];
+    int tk = (k == 0 || !draft_toks) ? anchor_ids[b] : draft_toks[b * draft_stride + (k - 1)];
     if (tk < 0 || tk >= 248320) tk = 0;
 
     if (by >= 16) {
@@ -2906,10 +2907,10 @@ __global__ void gather_round_embed_ple_k(
             p1 = (int64_t)anchor_ids[b];
         } else if (k == 2) {
             p2 = (int64_t)anchor_ids[b];
-            p1 = (int64_t)draft_toks[b * 7 + 0];
+            p1 = (int64_t)draft_toks[b * draft_stride + 0];
         } else {
-            p2 = (int64_t)draft_toks[b * 7 + (k - 3)];
-            p1 = (int64_t)draft_toks[b * 7 + (k - 2)];
+            p2 = (int64_t)draft_toks[b * draft_stride + (k - 3)];
+            p1 = (int64_t)draft_toks[b * draft_stride + (k - 2)];
         }
         int ngram_order = (h >> 3) + 2;
         int64_t cand1 = p1;
@@ -2944,7 +2945,7 @@ static void launch_multi_spec_core_ex(
     if (!use_graph) {
         step_multi_spec_device(p, slot_ids, pos_arr, B, K, regime, want_logits);
     } else {
-        int key = (B & 63) | ((K & 15) << 6) | (((p->tap_mode + 2) & 15) << 10) | ((regime & 1) << 14) | ((want_logits & 3) << 15);
+        int key = (B & 63) | (((K - 1) & 15) << 6) | (((p->tap_mode + 2) & 15) << 10) | ((regime & 1) << 14) | ((want_logits & 3) << 15);
         GSlot* s = ms_slot_for(key);
         if (!s || s->state == 3) {
             step_multi_spec_device(p, slot_ids, pos_arr, B, K, regime, want_logits);
@@ -3062,7 +3063,7 @@ extern "C" int qwen4_verify_gpu_tables(
         p->gpu_embed, p->d_ple_shards, p->d_ple_mult, p->d_ple_sizes, p->d_ple_offs,
         p->ple_weight_scale, p->ple_shard_size, p->ple_eos,
         p->d_anchor_ids, nullptr, p->d_prev2_ids,
-        n, 1, p->bembed, p->bple);
+        n, 1, 0, p->bembed, p->bple);
     std::vector<float> got_emb((size_t)n * kH);
     std::vector<float> got_ple((size_t)n * kH);
     CHECK_CUDA(cudaMemcpyAsync(got_emb.data(), p->bembed, (size_t)n * kH * sizeof(float), cudaMemcpyDeviceToHost, cudaStreamPerThread));
@@ -3164,7 +3165,7 @@ static int dflash_batch_round_ex(
             p->gpu_embed, p->d_ple_shards, p->d_ple_mult, p->d_ple_sizes, p->d_ple_offs,
             p->ple_weight_scale, p->ple_shard_size, p->ple_eos,
             p->d_anchor_ids, d_draft, p->d_prev2_ids,
-            B, k_step, p->bembed, p->bple);
+            B, k_step, 7, p->bembed, p->bple);
         if (df_timing_on) cudaEventRecord(df_ev1, cudaStreamPerThread);
         step_multi_spec_device(p, slot_ids, pos_arr, B, k_step, regime, want_logits);
         if (df_timing_on) cudaEventRecord(df_ev2, cudaStreamPerThread);
@@ -3313,20 +3314,20 @@ extern "C" int qwen4_ngram_batch_verify(
     memcpy(pin_p2, prev2_pairs, (size_t)B * 2 * sizeof(int));
     memcpy(pin_sl, slot_ids, (size_t)B * sizeof(int));
     memcpy(pin_po, pos_arr, (size_t)B * sizeof(int));
-    // gather_round_embed_ple_k indexes d_draft at [b * 7 + (j - 1)]
+    int n_dr = k_step - 1;
     int* pin_dr = p->h_pin_prefill_toks;
-    memcpy(pin_dr, draft_ids, (size_t)B * 7 * sizeof(int));
+    memcpy(pin_dr, draft_ids, (size_t)B * (size_t)n_dr * sizeof(int));
     CHECK_CUDA(cudaMemcpyAsync(p->d_anchor_ids, pin_a, (size_t)B * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
     CHECK_CUDA(cudaMemcpyAsync(p->d_prev2_ids, pin_p2, (size_t)B * 2 * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
     CHECK_CUDA(cudaMemcpyAsync(p->d_slot_ids, pin_sl, (size_t)B * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
     CHECK_CUDA(cudaMemcpyAsync(p->dpos_slots, pin_po, (size_t)B * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
-    CHECK_CUDA(cudaMemcpyAsync(p->d_prefill_toks, pin_dr, (size_t)B * 7 * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
+    CHECK_CUDA(cudaMemcpyAsync(p->d_prefill_toks, pin_dr, (size_t)B * (size_t)n_dr * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
 
     gather_round_embed_ple_k<<<dim3(B * k_step, 24), 128, 0, cudaStreamPerThread>>>(
         p->gpu_embed, p->d_ple_shards, p->d_ple_mult, p->d_ple_sizes, p->d_ple_offs,
         p->ple_weight_scale, p->ple_shard_size, p->ple_eos,
         p->d_anchor_ids, p->d_prefill_toks, p->d_prev2_ids,
-        B, k_step, p->bembed, p->bple);
+        B, k_step, n_dr, p->bembed, p->bple);
 
     launch_multi_spec_core_ex(p, slot_ids, pos_arr, B, k_step, regime, verify_toks_out, logits_out, top_ids_out, top_vals_out, want_logits);
     return 0;
@@ -3372,7 +3373,7 @@ static int step_multi_spec_gpu_ex(
         p->gpu_embed, p->d_ple_shards, p->d_ple_mult, p->d_ple_sizes, p->d_ple_offs,
         p->ple_weight_scale, p->ple_shard_size, p->ple_eos,
         p->d_k1_toks, nullptr, p->d_prev2_ids,
-        B, 1, p->bembed, p->bple);
+        B, 1, 0, p->bembed, p->bple);
 
     launch_multi_spec_core_ex(p, slot_ids, pos_arr, B, 1, regime, tokens_out, logits_out, top_ids_out, top_vals_out, want_logits);
     return 0;
@@ -3458,7 +3459,7 @@ __global__ void gather_spec_taps_packed_k(
     int t = d_ext_t[row];
     int s = idx / kH;
     int d = idx - s * kH;
-    dst[(size_t)row * (5 * kH) + idx] = tbl[sid].spec_tap[((size_t)s * 8 + t) * kH + d];
+    dst[(size_t)row * (5 * kH) + idx] = tbl[sid].spec_tap[((size_t)s * 16 + t) * kH + d];
 }
 
 extern "C" int qwen4_commit_and_extend_multi_spec(

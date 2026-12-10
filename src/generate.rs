@@ -190,6 +190,9 @@ extern "C" {
     fn qwen4_pfx_dev_free(ptr: *mut u8);
     fn qwen4_pfx_dev_trim();
     fn qwen4_prefix_save_dev(p: *mut Persist, pos: i32, dev: *mut u8, cap: usize) -> i32;
+    fn qwen4_pfx_stage_recurrent(p: *mut Persist, pos: i32);
+    fn qwen4_prefix_bytes_staged(p: *mut Persist, pos: i32) -> usize;
+    fn qwen4_prefix_save_staged_dev(p: *mut Persist, pos: i32, dev: *mut u8, cap: usize) -> i32;
     fn qwen4_prefix_load_dev(p: *mut Persist, pos: i32, dev: *const u8, n: usize) -> i32;
     fn dfa4_prefix_save_dev(dev: *mut u8, pos: i32) -> i32;
     fn dfa4_prefix_load_dev(dev: *const u8, pos: i32) -> i32;
@@ -1074,28 +1077,51 @@ fn brane_hybrid_spec_on() -> bool {
     })
 }
 
-/// Bounded reverse suffix n-gram lookup over recent seq window for lossless DFlash2 skip.
-fn brane_ngram_propose(seq: &[i64], k: usize) -> Option<Vec<i32>> {
+/// High-precision longest-suffix n-gram drafter over recent 16K window (up to k_draft=15 / k_step=16).
+fn brane_ngram_propose_adaptive(seq: &[i64], base_k: usize, allow_k15: bool) -> Option<Vec<i32>> {
     let n = seq.len();
-    if n < 8 || k == 0 { return None; }
-    // Require exact 4-token suffix match for high precision on code/JSON/doc edits
+    if n < 8 || base_k == 0 { return None; }
     let pat = &seq[n - 4..n];
-    // Cap scan window to last 16384 tokens so latency stays O(1) even at 131K context
     let floor = n.saturating_sub(16384);
     let mut i = n - 5;
+    let mut hits = 0usize;
+    let mut best_start = 0usize;
+    let mut best_mlen = 0usize;
     loop {
         if seq[i] == pat[0] && seq[i + 1] == pat[1] && seq[i + 2] == pat[2] && seq[i + 3] == pat[3] {
             let start = i + 4;
-            if start + k <= n {
-                let mut out = Vec::with_capacity(k);
-                for j in 0..k { out.push(seq[start + j] as i32); }
-                return Some(out);
+            if start + base_k <= n {
+                hits += 1;
+                let max_back = i.min(n - 4).min(12);
+                let mut extra = 0usize;
+                while extra < max_back && seq[i - 1 - extra] == seq[n - 5 - extra] {
+                    extra += 1;
+                }
+                let mlen = 4 + extra;
+                if mlen > best_mlen {
+                    best_mlen = mlen;
+                    best_start = start;
+                    if best_mlen >= 12 { break; }
+                }
+                if hits >= 48 { break; }
             }
         }
         if i <= floor { break; }
         i -= 1;
     }
+    if best_mlen >= 5 || hits >= 2 {
+        let want = if allow_k15 && best_start + 15 <= n { 15 } else { base_k };
+        if best_start + want <= n {
+            let mut out = Vec::with_capacity(want);
+            for j in 0..want { out.push(seq[best_start + j] as i32); }
+            return Some(out);
+        }
+    }
     None
+}
+
+fn brane_ngram_propose(seq: &[i64], k: usize) -> Option<Vec<i32>> {
+    brane_ngram_propose_adaptive(seq, k, false)
 }
 
 fn adaptive_k_costs() -> (f64, f64, f64) {
@@ -1313,8 +1339,12 @@ fn prefix_clear_requested() {
 }
 
 fn prefix_capture(p: *mut Persist, pos: i32, kind: i32) -> Option<PrefixBlob> {
+    prefix_capture_ex(p, pos, kind, false)
+}
+
+fn prefix_capture_ex(p: *mut Persist, pos: i32, kind: i32, staged: bool) -> Option<PrefixBlob> {
     unsafe {
-        let n_eng = qwen4_prefix_bytes(p, pos);
+        let n_eng = if staged { qwen4_prefix_bytes_staged(p, pos) } else { qwen4_prefix_bytes(p, pos) };
         if n_eng == 0 || n_eng > (8usize << 30) { return None; }
         let eng_dev = qwen4_pfx_dev_alloc(n_eng);
         if eng_dev.is_null() { return None; }
@@ -1326,7 +1356,12 @@ fn prefix_capture(p: *mut Persist, pos: i32, kind: i32) -> Option<PrefixBlob> {
             df_host: Vec::new(),
             mt_host: Vec::new(),
         };
-        if qwen4_prefix_save_dev(p, pos, blob.eng_dev, n_eng) != 0 { return None; }
+        let rc_save = if staged {
+            qwen4_prefix_save_staged_dev(p, pos, blob.eng_dev, n_eng)
+        } else {
+            qwen4_prefix_save_dev(p, pos, blob.eng_dev, n_eng)
+        };
+        if rc_save != 0 { return None; }
         let a4 = DFLASH_A4.load(std::sync::atomic::Ordering::Relaxed) != 0;
         if kind == 2 {
             let nb = if a4 { dfa4_prefix_bytes(pos) } else { df_prefix_bytes(pos) };
@@ -1405,10 +1440,18 @@ fn prefix_restore(p: *mut Persist, prompt: &[i64], kind: i32, req_salt: u64) -> 
 }
 
 fn prefix_store(p: *mut Persist, tokens: &[i64], kind: i32, req_salt: u64) {
+    prefix_store_ex(p, tokens, kind, req_salt, false);
+}
+
+fn prefix_store_staged(p: *mut Persist, tokens: &[i64], kind: i32, req_salt: u64) {
+    prefix_store_ex(p, tokens, kind, req_salt, true);
+}
+
+fn prefix_store_ex(p: *mut Persist, tokens: &[i64], kind: i32, req_salt: u64, staged: bool) {
     let bytes = prefix_budget();
     let max_save_toks: usize = std::env::var("BRANE_PREFIX_MAX_SAVE_TOKENS")
         .ok().and_then(|v| v.parse().ok()).unwrap_or(135168);
-    if bytes == 0 || tokens.len() < 512 || tokens.len() > max_save_toks || tokens.len() % 64 != 0 { return; }
+    if bytes == 0 || tokens.len() < 512 || tokens.len() > max_save_toks || tokens.len() % 16 != 0 { return; }
     let t_save = Instant::now();
     let meta = crate::prefix_cache::SlotMeta {
         pos: tokens.len(),
@@ -1441,7 +1484,7 @@ fn prefix_store(p: *mut Persist, tokens: &[i64], kind: i32, req_salt: u64) {
         rt.salts[plan.slot_id] = 0;
         plan
     };
-    let Some(blob) = prefix_capture(p, tokens.len() as i32, kind) else {
+    let Some(blob) = prefix_capture_ex(p, tokens.len() as i32, kind, staged) else {
         eprintln!("PREFIX_SAVE_FAIL tokens {}", tokens.len());
         return;
     };
@@ -3121,6 +3164,8 @@ struct PrefillSlot {
     last_outs: Vec<i32>,
     echo: bool,
     logprobs: Vec<Option<f32>>,
+    staged_pfx: usize,
+    df_pending_from: usize,
 }
 
 enum SlotState {
@@ -3463,9 +3508,9 @@ fn prewarm_round_graphs(engine: *mut Persist, spec: SpecCfg, max_batch: usize, m
     if brane_hybrid_spec_on() {
         let slot_ids = [0i32];
         let anchor_ids = [248077i32];
-        let draft_ids = [248077i32; 7];
+        let draft_ids = [248077i32; 15];
         let prev2_pairs = [248044i32, 248077i32];
-        for &k in ks {
+        for &k in &[4usize, 6, 8, 16] {
             let mut verify = vec![0i32; k];
             for regime in 0..2 {
                 let pos_arr = [if regime == 1 { 2048i32 } else { 0i32 }];
@@ -3497,7 +3542,7 @@ fn serve_batched(
     let df_kind = if use_dflash_batch { 2i32 } else { 0i32 };
     let mut logits_buf = vec![0f32; max_batch * 248320];
     let mut spec_logits_buf: Vec<f32> = Vec::new();
-    let max_k_step = draft_cap() + 1;
+    let max_k_step = (draft_cap() + 1).max(16);
     let mut spec_top_ids = vec![0i32; max_batch * max_k_step * 128];
     let mut spec_top_vals = vec![0f32; max_batch * max_k_step * 128];
     let emb_mask = if use_dflash_batch { embed_row(map, &mut open, 248077) } else { Vec::new() };
@@ -3539,7 +3584,7 @@ fn serve_batched(
     let mut pos_arr: Vec<i32> = Vec::with_capacity(max_batch);
     let mut anchor_ids: Vec<i32> = Vec::with_capacity(max_batch);
     let mut prev2_pairs: Vec<i32> = Vec::with_capacity(max_batch * 2);
-    let mut drafts_flat: Vec<i32> = Vec::with_capacity(max_batch * draft_cap());
+    let mut drafts_flat: Vec<i32> = Vec::with_capacity(max_batch * 15);
     let mut tok_out: Vec<i32> = Vec::with_capacity(max_batch * max_k_step);
     let mut acc_arr: Vec<i32> = Vec::with_capacity(max_batch);
     let mut cache_len_arr: Vec<i32> = Vec::with_capacity(max_batch);
@@ -3598,7 +3643,7 @@ fn serve_batched(
                 }
             }
             let prompt_len = ids.len();
-            let pfx_grid = chunk.min(64);
+            let pfx_grid = chunk.min(16);
             let req_salt = salt_hash(req.cache_salt.as_deref());
             let echo = req.echo && req.logprobs_count > 0;
             let mut prefix_cached = if echo {
@@ -3627,7 +3672,7 @@ fn serve_batched(
             }
             slots[s] = Some(SlotState::Prefilling(PrefillSlot {
                 req, ids, salt: req_salt, max_seq: max_seq_s, eff_max, t0, prefix_cached, boundary, t, last_outs: Vec::new(),
-                echo, logprobs,
+                echo, logprobs, staged_pfx: 0, df_pending_from: usize::MAX,
             }));
         }
 
@@ -3663,6 +3708,8 @@ fn serve_batched(
             if prefill_tokens_done > 0 && prefill_tokens_done + next_m > eff_chunk {
                 break;
             }
+            let active_slots = slots.iter().filter(|sl| sl.is_some()).count();
+            let solo_prefill = !has_decoding && active_slots == 1;
             let mut finish_to_decode = false;
             {
                 let Some(SlotState::Prefilling(pf)) = slots[ps].as_mut() else { unreachable!() };
@@ -3696,18 +3743,24 @@ fn serve_batched(
                     };
                     if need_df {
                         let ext_s = pf.t.max(df_keep_start);
-                        let ext_n = (pf.t + m) - ext_s;
-                        unsafe { let _ = dfa4_set_slot(ps as i32); }
-                        dflash_extend(engine, ext_s, ext_n);
+                        if solo_prefill {
+                            pf.df_pending_from = pf.df_pending_from.min(ext_s);
+                        } else {
+                            let ext_n = (pf.t + m) - ext_s;
+                            unsafe { let _ = dfa4_set_slot(ps as i32); }
+                            dflash_extend(engine, ext_s, ext_n);
+                        }
                     }
                     pf.t += m;
                     pf.last_outs = outs;
                     prefill_tokens_done += m;
-                    // Solo prefill / solo needles use the cache; concurrent
-                    // decode-shared prefill never pays a synchronous PREFIX_SAVE
-                    // (~20-1240ms) mid-decode. Echo bypasses prefix cache entirely.
-                    if !has_decoding && !pf.echo && pf.boundary > 0 && pf.t == pf.boundary && pf.boundary % 64 == 0 {
-                        prefix_store(engine, &pf.ids[..pf.boundary], df_kind, pf.salt);
+                    if !has_decoding && !pf.echo && pf.boundary > 0 && pf.t == pf.boundary && pf.boundary % 16 == 0 {
+                        if solo_prefill {
+                            unsafe { qwen4_pfx_stage_recurrent(engine, pf.boundary as i32); }
+                            pf.staged_pfx = pf.boundary;
+                        } else {
+                            prefix_store(engine, &pf.ids[..pf.boundary], df_kind, pf.salt);
+                        }
                     }
                 }
                 if pf.t >= prompt_len {
@@ -3715,7 +3768,7 @@ fn serve_batched(
                 }
             }
             if finish_to_decode {
-                let Some(SlotState::Prefilling(pf)) = slots[ps].take() else { unreachable!() };
+                let Some(SlotState::Prefilling(mut pf)) = slots[ps].take() else { unreachable!() };
                 if pf.req.alive.load(Ordering::Relaxed) {
                     let prompt_len = pf.ids.len();
                     let ttft = pf.t0.elapsed().as_secs_f64();
@@ -3730,6 +3783,24 @@ fn serve_batched(
                     let send_ok = pf.req.tx.send(SlotMsg::Token { id: tok0 as u32, piece: piece0 }).is_ok();
                     let eos_hit = !pf.req.ignore_eos && is_eos(tok0);
                     let hit_stop = eos_hit || generated.len() >= pf.eff_max || stop_hit;
+                    if send_ok && (pf.staged_pfx > 0 || (!hit_stop && pf.df_pending_from < prompt_len)) {
+                        unsafe {
+                            qwen4_persist_bind_slot(engine, ps as i32);
+                            if use_dflash_batch { let _ = dfa4_set_slot(ps as i32); }
+                        }
+                        if pf.staged_pfx > 0 {
+                            if use_dflash_batch && pf.df_pending_from < pf.staged_pfx {
+                                dflash_extend(engine, pf.df_pending_from, pf.staged_pfx - pf.df_pending_from);
+                                pf.df_pending_from = pf.staged_pfx;
+                            }
+                            prefix_store_staged(engine, &pf.ids[..pf.staged_pfx], df_kind, pf.salt);
+                        }
+                        if !hit_stop && use_dflash_batch && pf.df_pending_from < prompt_len {
+                            dflash_extend(engine, pf.df_pending_from, prompt_len - pf.df_pending_from);
+                        }
+                    } else if pf.staged_pfx > 0 {
+                        unsafe { qwen4_pfx_stage_recurrent(engine, -1); }
+                    }
                     if send_ok {
                         if hit_stop {
                             let finish = if eos_hit || stop_hit { "stop" } else { "length" };
@@ -3786,7 +3857,7 @@ fn serve_batched(
                 });
                 unsafe { qwen4_set_tap(engine, spec.tap); }
                 if can_k8 {
-                    let n_draft = draft_cap();
+                    let mut n_draft = draft_cap();
                     let mut k_draft = if spec.adaptive {
                         let p = if b_cnt > 1 {
                             let sum: f64 = active_ids.iter().map(|&sid| match &slots[sid as usize] {
@@ -3803,8 +3874,8 @@ fn serve_batched(
                     if let Some(fk) = df_force_k_env() {
                         k_draft = fk.saturating_sub(1).min(draft_cap());
                     }
-                    let k_step = k_draft + 1;
-                    let m_tot = b_cnt * k_step;
+                    let mut k_step = k_draft + 1;
+                    let mut m_tot = b_cnt * k_step;
                     pos_arr.clear();
                     drafts_flat.clear();
                     drafts_flat.resize(b_cnt * n_draft, 0i32);
@@ -3834,16 +3905,19 @@ fn serve_batched(
                             let s0 = active_ids[0] as usize;
                             if let Some(SlotState::Decoding(st0)) = slots[s0].as_mut() {
                                 if st0.ngram_cooldown == 0 {
+                                    let allow_k15 = st0.seq.len() + 16 < st0.max_seq;
                                     st0.seq.push(st0.next_tok);
-                                    let ng_opt = brane_ngram_propose(&st0.seq, k_draft);
+                                    let ng_opt = brane_ngram_propose_adaptive(&st0.seq, k_draft, allow_k15);
                                     st0.seq.pop();
                                     if let Some(ng) = ng_opt {
-                                        if ng.len() == k_draft {
-                                            for (j, &dt) in ng.iter().enumerate() {
-                                                drafts_flat[j] = dt;
-                                            }
-                                            used_ngram = true;
-                                        }
+                                        k_draft = ng.len();
+                                        n_draft = k_draft;
+                                        k_step = k_draft + 1;
+                                        m_tot = k_step;
+                                        drafts_flat.clear();
+                                        drafts_flat.extend_from_slice(&ng);
+                                        tok_out.resize(m_tot, 0i32);
+                                        used_ngram = true;
                                     }
                                 } else {
                                     st0.ngram_cooldown -= 1;
@@ -3998,8 +4072,15 @@ fn serve_batched(
                             st.rounds += 1;
                             st.al_sum += acc_b as u32;
                             st.drafted += k_draft as u32;
-                            if used_ngram && acc_b <= 1 { st.ngram_cooldown = 2; }
-                            if spec.adaptive { st.ema.observe((acc_b - 1) as u32, k_draft as u32); }
+                            if used_ngram {
+                                if acc_b <= 2 {
+                                    st.ngram_cooldown = 4;
+                                } else if k_draft > 7 && acc_b <= 4 {
+                                    st.ngram_cooldown = 1;
+                                }
+                            } else if spec.adaptive {
+                                st.ema.observe((acc_b - 1) as u32, k_draft as u32);
+                            }
                             st.accepted += (acc_b - 1) as u32;
                             for &ntok in commit.iter().skip(1).chain(std::iter::once(&pending_tok)) {
                                 let piece = tok.decode_step(ntok as u32, &mut st.utf8_pending);

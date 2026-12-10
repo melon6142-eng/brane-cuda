@@ -18,8 +18,6 @@ fn nvcc(manifest: &str, arch: &str, src: &str, obj: &Path) {
             "-I",
         ])
         .arg(Path::new(manifest).join("cuda").join("vendor"))
-        .arg("-I")
-        .arg("/home/tt/src/ref/TensorFold/zig/kernels/cuda")
         .arg(Path::new(manifest).join(src))
         .arg("-o")
         .arg(obj)

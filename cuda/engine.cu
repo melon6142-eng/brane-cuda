@@ -200,7 +200,7 @@ struct Persist {
     int snap_cache[40] = {};
     int snap_ncomp[10] = {};
     int snap_ple_swap = 0;
-    int snap_ple_which[8] = {};
+    int snap_ple_which[16] = {};
     int save_snaps = 0;
     int ssm_bf16 = 1;
     float *gdn_replay_k = nullptr, *gdn_replay_v = nullptr, *gdn_replay_a = nullptr, *gdn_replay_b = nullptr;
@@ -1629,14 +1629,14 @@ extern "C" void qwen4_persist_finish(Persist* p) {
     p->idx_blocks = (int*)cmalloc(p, (size_t)kChunk * 512 * sizeof(int));
     p->idx_exp = (int*)cmalloc(p, (size_t)kChunk * 2052 * sizeof(int));
     const size_t ts_bytes = (size_t)32 * 128 * 128 * (p->ssm_bf16 ? sizeof(__nv_bfloat16) : sizeof(float));
-    p->snap_conv = f((size_t)8 * 30 * kH4 * 3);
+    p->snap_conv = f((size_t)16 * 30 * kH4 * 3);
     p->snap_tem = (float*)cmalloc(p, (size_t)30 * ts_bytes);
-    p->snap_ple = f((size_t)8 * kH4 * 9);
-    p->snap_idx = f((size_t)8 * 10 * 4 * 128);
-    p->gdn_replay_k = f((size_t)30 * 8 * 16 * 128);
-    p->gdn_replay_v = f((size_t)30 * 8 * 32 * 128);
-    p->gdn_replay_a = f((size_t)30 * 8 * 32);
-    p->gdn_replay_b = f((size_t)30 * 8 * 32);
+    p->snap_ple = f((size_t)16 * kH4 * 9);
+    p->snap_idx = f((size_t)16 * 10 * 4 * 128);
+    p->gdn_replay_k = f((size_t)30 * 16 * 16 * 128);
+    p->gdn_replay_v = f((size_t)30 * 16 * 32 * 128);
+    p->gdn_replay_a = f((size_t)30 * 16 * 32);
+    p->gdn_replay_b = f((size_t)30 * 16 * 32);
     p->gdn_tem_ptrs = (void**)cmalloc(p, 30 * sizeof(void*));
     p->gdn_alog_ptrs = (const float**)cmalloc(p, 30 * sizeof(const float*));
     p->gdn_dt_ptrs = (const float**)cmalloc(p, 30 * sizeof(const float*));
@@ -1911,7 +1911,7 @@ extern "C" void qwen4_persist_finish(Persist* p) {
         s0.replay_v = p->gdn_replay_v;
         s0.replay_a = p->gdn_replay_a;
         s0.replay_b = p->gdn_replay_b;
-        s0.spec_tap = f((size_t)5 * 8 * kH);
+        s0.spec_tap = f((size_t)5 * 16 * kH);
         s0.max_seq = kMaxSeq;
         s0.allocated = 1;
     }
@@ -1993,14 +1993,14 @@ extern "C" void qwen4_persist_init_slots(Persist* p, int max_batch, int slot_max
             S.cache_len[q] = 0;
             S.idx_ncomp[q] = 0;
         }
-        S.snap_conv = (float*)cmalloc(p, (size_t)8 * 30 * kH4 * 3 * sizeof(float));
-        S.snap_ple = (float*)cmalloc(p, (size_t)8 * kH4 * 9 * sizeof(float));
-        S.snap_idx = (float*)cmalloc(p, (size_t)8 * 10 * 4 * 128 * sizeof(float));
-        S.replay_k = (float*)cmalloc(p, (size_t)30 * 8 * 16 * 128 * sizeof(float));
-        S.replay_v = (float*)cmalloc(p, (size_t)30 * 8 * 32 * 128 * sizeof(float));
-        S.replay_a = (float*)cmalloc(p, (size_t)30 * 8 * 32 * sizeof(float));
-        S.replay_b = (float*)cmalloc(p, (size_t)30 * 8 * 32 * sizeof(float));
-        S.spec_tap = (float*)cmalloc(p, (size_t)5 * 8 * kH * sizeof(float));
+        S.snap_conv = (float*)cmalloc(p, (size_t)16 * 30 * kH4 * 3 * sizeof(float));
+        S.snap_ple = (float*)cmalloc(p, (size_t)16 * kH4 * 9 * sizeof(float));
+        S.snap_idx = (float*)cmalloc(p, (size_t)16 * 10 * 4 * 128 * sizeof(float));
+        S.replay_k = (float*)cmalloc(p, (size_t)30 * 16 * 16 * 128 * sizeof(float));
+        S.replay_v = (float*)cmalloc(p, (size_t)30 * 16 * 32 * 128 * sizeof(float));
+        S.replay_a = (float*)cmalloc(p, (size_t)30 * 16 * 32 * sizeof(float));
+        S.replay_b = (float*)cmalloc(p, (size_t)30 * 16 * 32 * sizeof(float));
+        S.spec_tap = (float*)cmalloc(p, (size_t)5 * 16 * kH * sizeof(float));
         S.max_seq = slot_max_seq;
         S.allocated = 1;
     }
@@ -2370,7 +2370,7 @@ extern "C" void qwen4_set_save_snaps(Persist* p, int on) {
 }
 
 static void restore_conv_ple_idx(Persist* p, int slot, int cache_len) {
-    if (slot < 0 || slot >= 8) return;
+    if (slot < 0 || slot >= 16) return;
     int g = 0;
     int q = 0;
     int base = cache_len > 0 ? (cache_len - 1) & ~3 : 0;
@@ -2470,6 +2470,93 @@ extern "C" size_t qwen4_prefix_bytes(Persist* p, int pos) {
     int n_gdn = 0, n_qsa = 0, cache_len[16], ncomp[16];
     pfx_counts(p, &n_gdn, &n_qsa, cache_len, ncomp);
     return pfx_bytes(p, n_gdn, n_qsa, pos, ncomp);
+}
+
+static int g_staged_pfx_pos = -1;
+
+extern "C" void qwen4_pfx_stage_recurrent(Persist* p, int pos) {
+    if (!p || pos <= 0) { g_staged_pfx_pos = -1; return; }
+    int g = 0, q = 0;
+    size_t tem_n = tem_byte_size(p);
+    char* snap_t = (char*)p->snap_tem;
+    int raw_base = ((pos > 0 ? (pos - 1) : 0) & ~3) & kIdxRawMask;
+    for (int i = 0; i < kLayers; i++) {
+        Layer& L = p->layers[i];
+        if (!L.is_qsa) {
+            CHECK_CUDA(cudaMemcpyAsync(p->snap_conv + (size_t)g * kH4 * 3, L.conv_a, (size_t)kH4 * 3 * sizeof(float), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+            CHECK_CUDA(cudaMemcpyAsync(snap_t + (size_t)g * tem_n, L.tem_a, tem_n, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+            g++;
+        } else {
+            p->snap_ncomp[q] = L.idx_ncomp;
+            if (L.idx_raw && p->snap_idx) {
+                CHECK_CUDA(cudaMemcpyAsync(p->snap_idx + (size_t)q * 4 * 128, L.idx_raw + (size_t)raw_base * 128, (size_t)4 * 128 * sizeof(float), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+            }
+            q++;
+        }
+    }
+    CHECK_CUDA(cudaMemcpyAsync(p->snap_ple, p->ple_in, (size_t)kH4 * 9 * sizeof(float), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    p->snap_ple_swap = (p->ple_in == p->ple_sb) ? 1 : 0;
+    g_staged_pfx_pos = pos;
+}
+
+extern "C" size_t qwen4_prefix_bytes_staged(Persist* p, int pos) {
+    if (!p || pos <= 0 || g_staged_pfx_pos != pos) return 0;
+    int n_gdn = 0, n_qsa = 0, cache_len[16], cur_ncomp[16];
+    pfx_counts(p, &n_gdn, &n_qsa, cache_len, cur_ncomp);
+    return pfx_bytes(p, n_gdn, n_qsa, pos, p->snap_ncomp);
+}
+
+extern "C" int qwen4_prefix_save_staged_dev(Persist* p, int pos, void* dev, size_t cap) {
+    if (!p || !dev || pos <= 0 || g_staged_pfx_pos != pos) return 2;
+    int n_gdn = 0, n_qsa = 0, cache_len[16], cur_ncomp[16];
+    pfx_counts(p, &n_gdn, &n_qsa, cache_len, cur_ncomp);
+    size_t need = pfx_bytes(p, n_gdn, n_qsa, pos, p->snap_ncomp);
+    if (cap < need) return 3;
+    PfxHead h{};
+    h.magic = p->ssm_bf16 ? 0x50325832 : 0x50325831;
+    h.pos = pos;
+    h.ple_swap = p->snap_ple_swap;
+    h.n_gdn = n_gdn;
+    h.n_qsa = n_qsa;
+    for (int q = 0; q < n_qsa; q++) {
+        h.cache_len[q] = pos;
+        h.idx_ncomp[q] = p->snap_ncomp[q];
+    }
+    char* dst = (char*)dev;
+    CHECK_CUDA(cudaMemcpyAsync(dst, &h, sizeof(h), cudaMemcpyHostToDevice, cudaStreamPerThread));
+    dst += sizeof(h);
+    size_t conv_n = (size_t)kH4 * 3 * sizeof(float);
+    size_t tem_n = tem_byte_size(p);
+    const char* snap_t = (const char*)p->snap_tem;
+    for (int g = 0; g < n_gdn; g++) {
+        CHECK_CUDA(cudaMemcpyAsync(dst, p->snap_conv + (size_t)g * kH4 * 3, conv_n, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+        dst += conv_n;
+        CHECK_CUDA(cudaMemcpyAsync(dst, snap_t + (size_t)g * tem_n, tem_n, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+        dst += tem_n;
+    }
+    size_t ple_n = (size_t)kH4 * 9 * sizeof(float);
+    CHECK_CUDA(cudaMemcpyAsync(dst, p->snap_ple, ple_n, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    dst += ple_n;
+    int q = 0;
+    for (int i = 0; i < kLayers; i++) {
+        Layer& L = p->layers[i];
+        if (!L.is_qsa) continue;
+        size_t kv = (size_t)pos * 512 * sizeof(__nv_bfloat16);
+        size_t raw = (size_t)4 * 128 * sizeof(float);
+        size_t comp = (size_t)p->snap_ncomp[q] * 128 * sizeof(float);
+        CHECK_CUDA(cudaMemcpyAsync(dst, L.k_cache, kv, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+        dst += kv;
+        CHECK_CUDA(cudaMemcpyAsync(dst, L.v_cache, kv, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+        dst += kv;
+        CHECK_CUDA(cudaMemcpyAsync(dst, p->snap_idx + (size_t)q * 4 * 128, raw, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+        dst += raw;
+        if (comp) CHECK_CUDA(cudaMemcpyAsync(dst, L.idx_comp, comp, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+        dst += comp;
+        q++;
+    }
+    g_staged_pfx_pos = -1;
+    CHECK_CUDA(cudaStreamSynchronize(cudaStreamPerThread));
+    return 0;
 }
 
 extern "C" int qwen4_prefix_save(Persist* p, int pos, void* host, size_t cap) {

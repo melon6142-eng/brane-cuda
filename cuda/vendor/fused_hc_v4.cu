@@ -547,7 +547,9 @@ __global__ void hc_combine_norm_wide_bf(Qwen4HcParamsBf p) {
 extern "C" int qwen4_launch_hc_wide_bf(const Qwen4HcParamsBf* params) {
     if (!params || params->M < 1 || params->M > 8192) return 1;
     if (params->M <= 64) return 5;  /* bf16 path is M > 64 only */
-    if (const char* e = getenv("QWEN4_HC_BF_DBG")) if (e && e[0] == '1') fprintf(stderr, "HC-BF16 M=%d\n", params->M);
+    static int s_hc_dbg = -1;
+    if (s_hc_dbg < 0) { const char* e = getenv("QWEN4_HC_BF_DBG"); s_hc_dbg = (e && e[0] == '1') ? 1 : 0; }
+    if (s_hc_dbg) fprintf(stderr, "HC-BF16 M=%d\n", params->M);
     static float* gate = nullptr;
     static float* down = nullptr;
     static __nv_bfloat16* down_bf = nullptr;
@@ -596,12 +598,12 @@ extern "C" int qwen4_launch_hc_wide_bf(const Qwen4HcParamsBf* params) {
         if (params->w_down_fp8 && params->w_up_fp8) {
             hc_combine_norm_quant_wide_bf<<<sub.M, 512, 0, cudaStreamPerThread>>>(sub, xn_q, xn_bf, xn_s);
             int st = qwen4_dense_fp8_mnk_preq_raw_bf16(xn_q, sub.w_down_fp8, down_bf, sub.M, 272, 8192);
-            if (getenv("QWEN4_HC_BF_DBG")) fprintf(stderr, "  down preq_raw_bf16 st=%d M=%d\n", st, sub.M);
+            if (s_hc_dbg) fprintf(stderr, "  down preq_raw_bf16 st=%d M=%d\n", st, sub.M);
             if (st == 0) {
                 hc_scale_silu_quant_bf_wide<<<sub.M, 256, 0, cudaStreamPerThread>>>(
                     down_bf, xn_s, sub.s_down_fp8, lr_q, lr_s, sub.inj, sub.M, sub.use_combine);
                 st = qwen4_dense_fp8_mnk_preq_raw_bf16(lr_q, sub.w_up_fp8, gate_bf, sub.M, 8192, 256);
-                if (getenv("QWEN4_HC_BF_DBG")) fprintf(stderr, "  up preq_raw_bf16 st=%d M=%d\n", st, sub.M);
+                if (s_hc_dbg) fprintf(stderr, "  up preq_raw_bf16 st=%d M=%d\n", st, sub.M);
                 if (st == 0) {
                     hc_mix_scaled_bf_f4<<<((size_t)sub.M * 512 + 255) / 256, 256, 0, cudaStreamPerThread>>>(
                         gate_bf, lr_s, sub.s_up_fp8, xn_bf, sub.y, sub.M);
@@ -611,7 +613,7 @@ extern "C" int qwen4_launch_hc_wide_bf(const Qwen4HcParamsBf* params) {
                 }
             }
             st = qwen4_dense_fp8_mnk_preq(xn_q, xn_s, sub.w_down_fp8, sub.s_down_fp8, down, sub.M, 272, 8192);
-            if (getenv("QWEN4_HC_BF_DBG")) fprintf(stderr, "  down preq st=%d M=%d\n", st, sub.M);
+            if (s_hc_dbg) fprintf(stderr, "  down preq st=%d M=%d\n", st, sub.M);
             if (st != 0) return st;
             hc_silu_kernel<<<((size_t)sub.M * 272 + 127) / 128, 128, 0, cudaStreamPerThread>>>(
                 down, sub.lowrank, sub.inj, sub.M, 272, sub.use_combine);

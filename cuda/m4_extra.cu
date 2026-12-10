@@ -18,6 +18,8 @@ extern "C" int qwen4_tf_moe_prepare(int layer, unsigned char* gw, unsigned char*
 extern "C" int qwen4_tf_moe(int layer, const float* x, const int* ids, const float* topw, float* y, int M);
 extern "C" int qwen4_tf_moe_shared(int layer, const float* x, const int* ids, const float* topw, const float* shared, const float* sig, float* y, int M);
 extern "C" int qwen4_tf_moe_shared_bf(int layer, const float* x, const int* ids, const float* topw, const __nv_bfloat16* shared_bf, const float* sh_as, const float* sh_bs, const float* sig, float* y, int M);
+extern "C" int qwen4_tf_moe_shared_bf_gw(int layer, const float* x, const int* ids, const float* topw, const __nv_bfloat16* shared_bf, const float* sh_as, const float* sh_bs, const float* gatew, float* sig, float* y, int M);
+extern "C" int qwen4_dense_fp8_mnk_preq_raw_bf16(const unsigned char* xq, const unsigned char* w, __nv_bfloat16* y, int M, int N, int K);
 extern "C" void qwen4_sub_begin(Persist* p, int code);
 extern "C" void qwen4_sub_end(Persist* p);
 
@@ -734,6 +736,154 @@ __global__ void split_qsa_qkv_kernel(const float* __restrict__ qkv, float* __res
     else v[(size_t)m * 512 + (idx - 8704)] = x;
 }
 
+__global__ void silu_mul_scaled_bf_quant_fp8_k(
+    const __nv_bfloat16* __restrict__ gu_bf,
+    const float* __restrict__ gu_xs,
+    const float* __restrict__ gu_ws,
+    unsigned char* __restrict__ out_xq,
+    float* __restrict__ out_xs,
+    int M)
+{
+    int m = (int)blockIdx.x;
+    if (m >= M) return;
+    int tid = (int)threadIdx.x; // 0..127 -> 4 elements each = 512
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    float xs = gu_xs[m];
+    uint2 ug = reinterpret_cast<const uint2*>(gu_bf + (size_t)m * 1024)[tid];
+    uint2 uu = reinterpret_cast<const uint2*>(gu_bf + (size_t)m * 1024 + 512)[tid];
+    float2 g01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ug.x));
+    float2 g23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ug.y));
+    float2 u01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&uu.x));
+    float2 u23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&uu.y));
+    float4 sg = reinterpret_cast<const float4*>(gu_ws)[tid];
+    float4 su = reinterpret_cast<const float4*>(gu_ws + 512)[tid];
+    float g0 = g01.x * (xs * sg.x), g1 = g01.y * (xs * sg.y), g2 = g23.x * (xs * sg.z), g3 = g23.y * (xs * sg.w);
+    float u0 = u01.x * (xs * su.x), u1 = u01.y * (xs * su.y), u2 = u23.x * (xs * su.z), u3 = u23.y * (xs * su.w);
+    float v0 = (g0 / (1.f + expf(-g0))) * u0;
+    float v1 = (g1 / (1.f + expf(-g1))) * u1;
+    float v2 = (g2 / (1.f + expf(-g2))) * u2;
+    float v3 = (g3 / (1.f + expf(-g3))) * u3;
+    float a = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, off));
+    __shared__ float sm[4];
+    if (lane == 0) sm[warp] = a;
+    __syncthreads();
+    if (tid == 0) {
+        float row_a = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+        float sc = row_a > 0.f ? (row_a / 448.f) : 1.f;
+        sm[0] = sc;
+        out_xs[m] = sc;
+    }
+    __syncthreads();
+    float inv = 1.f / sm[0];
+    uint32_t b0 = (uint32_t)(unsigned char)__nv_cvt_float_to_fp8(v0 * inv, __NV_SATFINITE, __NV_E4M3);
+    uint32_t b1 = (uint32_t)(unsigned char)__nv_cvt_float_to_fp8(v1 * inv, __NV_SATFINITE, __NV_E4M3);
+    uint32_t b2 = (uint32_t)(unsigned char)__nv_cvt_float_to_fp8(v2 * inv, __NV_SATFINITE, __NV_E4M3);
+    uint32_t b3 = (uint32_t)(unsigned char)__nv_cvt_float_to_fp8(v3 * inv, __NV_SATFINITE, __NV_E4M3);
+    reinterpret_cast<uint32_t*>(out_xq + (size_t)m * 512)[tid] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+__global__ void qsa_sigmoid_mul_quant_fp8_k(
+    const float* __restrict__ gate,
+    const float* __restrict__ x,
+    unsigned char* __restrict__ out_xq,
+    float* __restrict__ out_xs,
+    int rows)
+{
+    int m = (int)blockIdx.x;
+    if (m >= rows) return;
+    int tid = (int)threadIdx.x; // 0..255 -> 4 float4s = 4096 floats
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    const float4* g4 = reinterpret_cast<const float4*>(gate + (size_t)m * 4096);
+    const float4* x4 = reinterpret_cast<const float4*>(x + (size_t)m * 4096);
+    float4 reg[4];
+    float a = 0.f;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int i = tid + r * 256;
+        float4 gf = g4[i];
+        float4 xf = x4[i];
+        float4 vf;
+        vf.x = xf.x / (1.f + expf(-gf.x));
+        vf.y = xf.y / (1.f + expf(-gf.y));
+        vf.z = xf.z / (1.f + expf(-gf.z));
+        vf.w = xf.w / (1.f + expf(-gf.w));
+        reg[r] = vf;
+        a = fmaxf(a, fmaxf(fmaxf(fabsf(vf.x), fabsf(vf.y)), fmaxf(fabsf(vf.z), fabsf(vf.w))));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, off));
+    __shared__ float sm[8];
+    if (lane == 0) sm[warp] = a;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? sm[lane] : 0.f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+        if (lane == 0) {
+            float sc = v > 0.f ? (v / 448.f) : 1.f;
+            sm[0] = sc;
+            out_xs[m] = sc;
+        }
+    }
+    __syncthreads();
+    float inv = 1.f / sm[0];
+    uint32_t* y4 = reinterpret_cast<uint32_t*>(out_xq + (size_t)m * 4096);
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int i = tid + r * 256;
+        float4 f = reg[r];
+        uint32_t b0 = (uint32_t)(unsigned char)__nv_cvt_float_to_fp8(f.x * inv, __NV_SATFINITE, __NV_E4M3);
+        uint32_t b1 = (uint32_t)(unsigned char)__nv_cvt_float_to_fp8(f.y * inv, __NV_SATFINITE, __NV_E4M3);
+        uint32_t b2 = (uint32_t)(unsigned char)__nv_cvt_float_to_fp8(f.z * inv, __NV_SATFINITE, __NV_E4M3);
+        uint32_t b3 = (uint32_t)(unsigned char)__nv_cvt_float_to_fp8(f.w * inv, __NV_SATFINITE, __NV_E4M3);
+        y4[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+}
+
+__global__ void rms_rope_k_cache_write_m_kernel(
+    const float* __restrict__ k_in, const float* __restrict__ v_in,
+    const float* __restrict__ w, const float* __restrict__ rope,
+    __nv_bfloat16* __restrict__ dk, __nv_bfloat16* __restrict__ dv,
+    const int* __restrict__ dpos, int M)
+{
+    int h = (int)blockIdx.x; // 0..1
+    int m = (int)blockIdx.y;
+    if (m >= M) return;
+    int t = (int)threadIdx.x; // 0..255
+    int seq = *dpos + m;
+    const float* cos = rope + (size_t)seq * 64;
+    const float* sin = cos + 32;
+    int off = h * 256 + t;
+    float kv = k_in[(size_t)m * 512 + off];
+    float vv = v_in[(size_t)m * 512 + off];
+    __shared__ float red[256];
+    __shared__ float tmp[256];
+    red[t] = kv * kv;
+    __syncthreads();
+    for (int k = 128; k > 0; k >>= 1) {
+        if (t < k) red[t] += red[t + k];
+        __syncthreads();
+    }
+    float inv = rsqrtf(red[0] / 256.f + 1e-6f);
+    tmp[t] = kv * inv * (1.f + w[t]);
+    __syncthreads();
+    if (t < 32) {
+        float r1 = tmp[t];
+        float r2 = tmp[32 + t];
+        float c = cos[t];
+        float s = sin[t];
+        tmp[t] = r1 * c - r2 * s;
+        tmp[32 + t] = r2 * c + r1 * s;
+    }
+    __syncthreads();
+    dk[(size_t)seq * 512 + off] = __float2bfloat16(tmp[t]);
+    dv[(size_t)seq * 512 + off] = __float2bfloat16(vv);
+}
+
 __global__ void silu_mul_fused_kernel(const float* __restrict__ gu, float* __restrict__ out, int M) {
     int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
     int total = M * 512;
@@ -1086,27 +1236,50 @@ static void moe_unified(Persist* p, Layer& L, int M) {
     gemm_cs(L.router, p->bblock, p->blogits, M);
     qwen4_sub_end(p);
     qwen4_sub_begin(p, 122);
-    if (L.se_gu.w) {
-        if (M > 64 && L.router.kind == 0 && L.se_gu.kind == 0 &&
-            qwen4_dense_bf16_mnk_reuse((const unsigned short*)L.se_gu.w, p->bsh_gu, M, L.se_gu.N, L.se_gu.K) == 0) {
-        } else {
-            gemm_cs(L.se_gu, p->bblock, p->bsh_gu, M);
-        }
-        silu_mul_fused_kernel<<<(M * kI + 255) / 256, 256, 0, cudaStreamPerThread>>>(p->bsh_gu, p->bshm, M);
-    } else {
-        gemm_cs(L.se_gate, p->bblock, p->bshg, M);
-        gemm_cs(L.se_up, p->bblock, p->bshu, M);
-        silu_mul_kernel<<<(M * kI + 255) / 256, 256>>>(p->bshg, p->bshu, p->bshm, M * kI);
-    }
     bool se_bf_fused = false;
+    bool se_gw_fused = false;
     const float* se_xscale = nullptr;
     __nv_bfloat16* se_bf_buf = reinterpret_cast<__nv_bfloat16*>(p->bshd);
-    if (M > 64 && L.se_down.kind == 1 && gemm_cs_raw_bf16(L.se_down, p->bshm, se_bf_buf, &se_xscale, M)) {
-        se_bf_fused = true;
-    } else {
-        gemm_cs(L.se_down, p->bshm, p->bshd, M);
+    static float* g_se_mid_xs = nullptr;
+    if (M > 64 && !g_se_mid_xs) cudaMalloc(&g_se_mid_xs, 8192 * sizeof(float));
+    unsigned char* se_mid_xq = nullptr;
+    float* se_mid_xs_tmp = nullptr;
+    const float* gu_xs = nullptr;
+    __nv_bfloat16* se_gu_bf = reinterpret_cast<__nv_bfloat16*>(p->bsh_gu);
+    if (M > 64 && L.se_gu.w && L.se_gu.kind == 1 && L.se_down.kind == 1 && g_se_mid_xs &&
+        gemm_cs_raw_bf16(L.se_gu, p->bblock, se_gu_bf, &gu_xs, M) &&
+        qwen4_dense_fp8_get_xbuf(M, 512, &se_mid_xq, &se_mid_xs_tmp) == 0) {
+        silu_mul_scaled_bf_quant_fp8_k<<<M, 128, 0, cudaStreamPerThread>>>(
+            se_gu_bf, gu_xs, L.se_gu.scales, se_mid_xq, g_se_mid_xs, M);
+        if (qwen4_dense_fp8_mnk_preq_raw_bf16(se_mid_xq, L.se_down.w, se_bf_buf, M, L.se_down.N, L.se_down.K) == 0) {
+            se_bf_fused = true;
+            se_gw_fused = true;
+            se_xscale = g_se_mid_xs;
+        }
     }
-    gemv_fp32_kernel<<<dim3(1, M), 128, kH * sizeof(float)>>>(L.se_gatew, p->bblock, p->bsig, 1, kH);
+    if (!se_bf_fused) {
+        if (L.se_gu.w) {
+            if (M > 64 && L.router.kind == 0 && L.se_gu.kind == 0 &&
+                qwen4_dense_bf16_mnk_reuse((const unsigned short*)L.se_gu.w, p->bsh_gu, M, L.se_gu.N, L.se_gu.K) == 0) {
+            } else {
+                gemm_cs(L.se_gu, p->bblock, p->bsh_gu, M);
+            }
+            silu_mul_fused_kernel<<<(M * kI + 255) / 256, 256, 0, cudaStreamPerThread>>>(p->bsh_gu, p->bshm, M);
+        } else {
+            gemm_cs(L.se_gate, p->bblock, p->bshg, M);
+            gemm_cs(L.se_up, p->bblock, p->bshu, M);
+            silu_mul_kernel<<<(M * kI + 255) / 256, 256>>>(p->bshg, p->bshu, p->bshm, M * kI);
+        }
+        if (M > 64 && L.se_down.kind == 1 && gemm_cs_raw_bf16(L.se_down, p->bshm, se_bf_buf, &se_xscale, M)) {
+            se_bf_fused = true;
+            se_gw_fused = true;
+        } else {
+            gemm_cs(L.se_down, p->bshm, p->bshd, M);
+        }
+    }
+    if (!se_gw_fused) {
+        gemv_fp32_kernel<<<dim3(1, M), 128, kH * sizeof(float)>>>(L.se_gatew, p->bblock, p->bsig, 1, kH);
+    }
     qwen4_sub_end(p);
     qwen4_sub_begin(p, 123);
     if (!g_brane_exp_init) brane_init_expert_hooks();
@@ -1117,8 +1290,12 @@ static void moe_unified(Persist* p, Layer& L, int M) {
     if (g_brane_exp_hist) brane_record_hist_kernel<<<M, 8>>>(p->moe_ids, g_brane_exp_hist + li * kExperts);
     qwen4_sub_end(p);
     qwen4_sub_begin(p, 124);
-    if (se_bf_fused && qwen4_tf_moe_shared_bf(li, p->bblock, p->moe_ids, p->moe_wt, se_bf_buf, se_xscale, L.se_down.scales, p->bsig, p->bmoe, M) == 0) {
+    if (se_bf_fused && se_gw_fused &&
+        qwen4_tf_moe_shared_bf_gw(li, p->bblock, p->moe_ids, p->moe_wt, se_bf_buf, se_xscale, L.se_down.scales, L.se_gatew, p->bsig, p->bmoe, M) == 0) {
+    } else if (se_bf_fused && !se_gw_fused &&
+               qwen4_tf_moe_shared_bf(li, p->bblock, p->moe_ids, p->moe_wt, se_bf_buf, se_xscale, L.se_down.scales, p->bsig, p->bmoe, M) == 0) {
     } else {
+        if (se_gw_fused) gemv_fp32_kernel<<<dim3(1, M), 128, kH * sizeof(float)>>>(L.se_gatew, p->bblock, p->bsig, 1, kH);
         if (se_bf_fused) gemm_cs(L.se_down, p->bshm, p->bshd, M);
         ck_launch(qwen4_tf_moe_shared(li, p->bblock, p->moe_ids, p->moe_wt, p->bshd, p->bsig, p->bmoe, M), "tf-moe-sh");
     }
@@ -1495,8 +1672,13 @@ static void run_qsa(Persist* p, Layer& L, int pos_start, int M) {
     if (L.idx_qk.w) gemm_cs(L.idx_qk, p->bblock, p->bidx, M);
     if (!qsa_split_done) qsa_split_m_kernel<<<dim3(16, M), 256>>>(bq_p, p->bqrope, p->bqgate, M);
     rms_rope_m_kernel<<<dim3(16, M), 256>>>(p->bqrope, L.q_norm, p->rope, g_dpos, 4096, M);
-    rms_rope_m_kernel<<<dim3(2, M), 256>>>(bk_p, L.k_norm, p->rope, g_dpos, 512, M);
-    cache_write_m_kernel<<<dim3(2, M), 256>>>(bk_p, bv_p, L.k_cache, L.v_cache, g_dpos, M);
+    if (M >= 64 && !p->save_snaps) {
+        rms_rope_k_cache_write_m_kernel<<<dim3(2, M), 256, 0, cudaStreamPerThread>>>(
+            bk_p, bv_p, L.k_norm, p->rope, L.k_cache, L.v_cache, g_dpos, M);
+    } else {
+        rms_rope_m_kernel<<<dim3(2, M), 256>>>(bk_p, L.k_norm, p->rope, g_dpos, 512, M);
+        cache_write_m_kernel<<<dim3(2, M), 256>>>(bk_p, bv_p, L.k_cache, L.v_cache, g_dpos, M);
+    }
     qwen4_sub_end(p);
     qwen4_sub_begin(p, 131);
     if (L.idx_raw) {
@@ -1509,7 +1691,11 @@ static void run_qsa(Persist* p, Layer& L, int pos_start, int M) {
         }
     }
     qwen4_sub_end(p);
-    if (M >= 64) {
+    unsigned char* qsa_out_xq = nullptr;
+    float* qsa_out_xs = nullptr;
+    bool qsa_direct_fp8 = (M > 64 && L.o.kind == 1 && L.o.w && L.o.scales &&
+                           qwen4_dense_fp8_get_xbuf(M, 4096, &qsa_out_xq, &qsa_out_xs) == 0);
+    if (M > 64) {
         auto one = [&](int base, int count, int sparse) {
             if (count < 1) return;
             if (sparse) {
@@ -1530,9 +1716,15 @@ static void run_qsa(Persist* p, Layer& L, int pos_start, int M) {
                     ck_launch(qwen4_tf_qsa_sparse(
                         p->bqrope + (size_t)sub_base * 4096, L.k_cache, L.v_cache, p->idx_exp + (size_t)sub_base * 2052,
                         p->bncore + (size_t)sub_base * 4096, pos_start + sub_base, sc), "tf-qsa-sparse");
-                    sigmoid_mul_vec_kernel<<<(sc * 4096 + 255) / 256, 256>>>(
-                        p->bqgate + (size_t)sub_base * 4096, p->bncore + (size_t)sub_base * 4096,
-                        p->bahead + (size_t)sub_base * 4096, sc * 4096);
+                    if (qsa_direct_fp8) {
+                        qsa_sigmoid_mul_quant_fp8_k<<<sc, 256, 0, cudaStreamPerThread>>>(
+                            p->bqgate + (size_t)sub_base * 4096, p->bncore + (size_t)sub_base * 4096,
+                            qsa_out_xq + (size_t)sub_base * 4096, qsa_out_xs + sub_base, sc);
+                    } else {
+                        sigmoid_mul_vec_kernel<<<(sc * 4096 + 255) / 256, 256>>>(
+                            p->bqgate + (size_t)sub_base * 4096, p->bncore + (size_t)sub_base * 4096,
+                            p->bahead + (size_t)sub_base * 4096, sc * 4096);
+                    }
                     qwen4_sub_end(p);
                 }
             } else {
@@ -1540,9 +1732,15 @@ static void run_qsa(Persist* p, Layer& L, int pos_start, int M) {
                 ck_launch(qwen4_tf_qsa_dense(
                     p->bqrope + (size_t)base * 4096, L.k_cache, L.v_cache,
                     p->bncore + (size_t)base * 4096, pos_start + base, count), "tf-qsa-dense");
-                sigmoid_mul_vec_kernel<<<(count * 4096 + 255) / 256, 256>>>(
-                    p->bqgate + (size_t)base * 4096, p->bncore + (size_t)base * 4096,
-                    p->bahead + (size_t)base * 4096, count * 4096);
+                if (qsa_direct_fp8) {
+                    qsa_sigmoid_mul_quant_fp8_k<<<count, 256, 0, cudaStreamPerThread>>>(
+                        p->bqgate + (size_t)base * 4096, p->bncore + (size_t)base * 4096,
+                        qsa_out_xq + (size_t)base * 4096, qsa_out_xs + base, count);
+                } else {
+                    sigmoid_mul_vec_kernel<<<(count * 4096 + 255) / 256, 256>>>(
+                        p->bqgate + (size_t)base * 4096, p->bncore + (size_t)base * 4096,
+                        p->bahead + (size_t)base * 4096, count * 4096);
+                }
                 qwen4_sub_end(p);
             }
         };
@@ -1554,6 +1752,13 @@ static void run_qsa(Persist* p, Layer& L, int pos_start, int M) {
             if (n_lo > M) n_lo = M;
             one(0, n_lo, 0);
             one(n_lo, M - n_lo, 1);
+        }
+        if (qsa_direct_fp8) {
+            qwen4_sub_begin(p, 133);
+            ck_launch(qwen4_dense_fp8_mnk_preq(qsa_out_xq, qsa_out_xs, L.o.w, L.o.scales, p->battn, M, L.o.N, L.o.K), "qsa-o-preq");
+            qwen4_sub_end(p);
+            L.cache_len = pos_start + M;
+            return;
         }
     } else if (pos_start + M <= 2048 || !L.idx_qk.w) {
         qsa_attn_range(p, L, 0, M, 0);
