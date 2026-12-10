@@ -1,5 +1,6 @@
 #include "qwen4_kernels.h"
 #include "common/topk_rows.cuh"
+#include "common/qmm_frag.cuh"
 #include <cooperative_groups.h>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
@@ -594,7 +595,7 @@ static bool ensure_qsa_buf(void) {
         if (cudaMalloc(&g_qsa_qbf, (size_t)1024 * 512 * sizeof(__nv_bfloat16)) != cudaSuccess) return false;
     }
     if (!g_qsa_kbf) {
-        if (cudaMalloc(&g_qsa_kbf, (size_t)65536 * 128 * sizeof(__nv_bfloat16)) != cudaSuccess) return false;
+        if (cudaMalloc(&g_qsa_kbf, (size_t)65568 * 128 * sizeof(__nv_bfloat16)) != cudaSuccess) return false;
     }
     if (!g_qsa_raw) {
         if (cudaMalloc(&g_qsa_raw, (size_t)16777216 * sizeof(float)) != cudaSuccess) return false;
@@ -634,6 +635,96 @@ __global__ void qsa_relu4_sum_kernel(const float* __restrict__ raw, float* __res
 }
 
 /* Score-only hostpos path (cuBLAS tensor-core, legacy tiled-kernel fallback). */
+
+static int qsa_tc_score_enabled(void) {
+    static int g_tc = -1;
+    if (g_tc < 0) {
+        const char* e = getenv("QWEN4_QSA_TC_SCORE");
+        g_tc = (e && e[0] == '0') ? 0 : 1;
+    }
+    return g_tc;
+}
+
+__global__ void __launch_bounds__(128, 2)
+qsa_score_tc_bf16_k(
+    const __nv_bfloat16* __restrict__ qbf,
+    const __nv_bfloat16* __restrict__ kbf,
+    float* __restrict__ scores,
+    int pos_base,
+    int mcount,
+    int max_ncomp)
+{
+    __shared__ __align__(16) __nv_bfloat16 qs[64][136];
+    __shared__ __align__(16) __nv_bfloat16 ks[64][136];
+
+    const int c0 = (int)blockIdx.x * 64;
+    const int l0 = (int)blockIdx.y * 16;
+    if (c0 >= max_ncomp || l0 >= mcount) return;
+
+    const int tid = (int)threadIdx.x;
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int group = lane >> 2;
+    const int t = lane & 3;
+
+    for (int idx = tid; idx < 64 * 16; idx += 128) {
+        int vec = idx >> 4;
+        int d8 = idx & 15;
+        int r = vec >> 2;
+        int h = vec & 3;
+        int w_dst = r >> 2;
+        int tok = r & 3;
+        int qrow = w_dst * 16 + ((h >= 2) ? 8 : 0) + 2 * tok + (h & 1);
+        uint4 val = (l0 + r < mcount)
+            ? *reinterpret_cast<const uint4*>(qbf + ((size_t)(l0 + r) * 4 + h) * 128 + d8 * 8)
+            : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&qs[qrow][d8 * 8]) = val;
+    }
+
+    for (int idx = tid; idx < 64 * 16; idx += 128) {
+        int kb = idx >> 4;
+        int d8 = idx & 15;
+        uint4 val = (c0 + kb < max_ncomp)
+            ? *reinterpret_cast<const uint4*>(kbf + (size_t)(c0 + kb) * 128 + d8 * 8)
+            : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&ks[kb][d8 * 8]) = val;
+    }
+    __syncthreads();
+
+    uint32_t qa[8][4];
+#pragma unroll
+    for (int ks_step = 0; ks_step < 8; ++ks_step) {
+        qmm_frag::ldmatrix4(qa[ks_step], &qs[w * 16 + (lane & 15)][ks_step * 16 + (lane >> 4) * 8]);
+    }
+
+#pragma unroll
+    for (int n8 = 0; n8 < 8; ++n8) {
+        if (c0 + n8 * 8 >= max_ncomp) break;
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int ks_step = 0; ks_step < 8; ks_step += 2) {
+            uint32_t b[4];
+            qmm_frag::ldmatrix4(b, &ks[n8 * 8 + (lane & 7)][ks_step * 16 + (lane >> 3) * 8]);
+            qmm_frag::mma(acc, qa[ks_step], b[0], b[1]);
+            qmm_frag::mma(acc, qa[ks_step + 1], b[2], b[3]);
+        }
+        float s0 = fmaxf(acc[0], 0.f) + fmaxf(acc[2], 0.f);
+        float s1 = fmaxf(acc[1], 0.f) + fmaxf(acc[3], 0.f);
+        s0 += __shfl_xor_sync(0xffffffffu, s0, 4);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, 4);
+        if ((group & 1) == 0) {
+            int r_loc = l0 + w * 4 + (group >> 1);
+            if (r_loc < mcount) {
+                int ncomp = (pos_base + r_loc + 1) / 4;
+                if (ncomp > kQsaMaxComp) ncomp = kQsaMaxComp;
+                int key0 = c0 + n8 * 8 + 2 * t;
+                if (key0 < ncomp) scores[(size_t)r_loc * kQsaMaxComp + key0] = s0;
+                if (key0 + 1 < ncomp) scores[(size_t)r_loc * kQsaMaxComp + key0 + 1] = s1;
+            }
+        }
+    }
+}
+
 extern "C" int qwen4_launch_qsa_score_hostpos_m(const float* q, const float* k, float* scores,
                                                const int* dpos, int pos_start, int m_base, int mcount) {
     if (mcount < 1) return 0;
@@ -641,6 +732,17 @@ extern "C" int qwen4_launch_qsa_score_hostpos_m(const float* q, const float* k, 
     int pos_base = pos_start + m_base;
     int max_ncomp = (pos_base + mcount) / 4;
     if (max_ncomp > kQsaMaxComp) max_ncomp = kQsaMaxComp;
+    if (max_ncomp <= 0) return 0;
+    if (qsa_tc_score_enabled() && mcount >= 16 && mcount <= 1024 && max_ncomp >= 16 && ensure_qsa_buf()) {
+        const float* qslice = q + (size_t)m_base * 512;
+        qsa_bf16_convert_kernel<<<(mcount * 128 + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+            qslice, g_qsa_qbf, mcount * 128);
+        qsa_bf16_convert_kernel<<<(max_ncomp * 32 + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+            k, g_qsa_kbf, max_ncomp * 32);
+        qsa_score_tc_bf16_k<<<dim3((max_ncomp + 63) / 64, (mcount + 15) / 16), 128, 0, cudaStreamPerThread>>>(
+            g_qsa_qbf, g_qsa_kbf, scores, pos_base, mcount, max_ncomp);
+        return (int)cudaGetLastError();
+    }
     int use_cublas = (g_qsa_cublas && mcount >= 16 && mcount <= 1024 && max_ncomp >= 16) ? 1 : 0;
     if (use_cublas && ensure_qsa_buf()) {
         if (!g_qsa_blas) {

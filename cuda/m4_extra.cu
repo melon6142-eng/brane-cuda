@@ -18,6 +18,9 @@ extern "C" int qwen4_tf_moe_prepare(int layer, unsigned char* gw, unsigned char*
 extern "C" int qwen4_tf_moe(int layer, const float* x, const int* ids, const float* topw, float* y, int M);
 extern "C" int qwen4_tf_moe_shared(int layer, const float* x, const int* ids, const float* topw, const float* shared, const float* sig, float* y, int M);
 extern "C" int qwen4_tf_moe_shared_bf(int layer, const float* x, const int* ids, const float* topw, const __nv_bfloat16* shared_bf, const float* sh_as, const float* sh_bs, const float* sig, float* y, int M);
+extern "C" int qwen4_dense_bf16_get_xbuf(int M, int K, __nv_bfloat16** xbf_out);
+extern "C" int qwen4_tf_moe_prep_all(int layer, const float* x, const float* gatew, float* sig, __nv_bfloat16* x_bf16, unsigned char* xq_fp8, float* xs_fp8, int M);
+extern "C" int qwen4_tf_moe_shared_bf_prepped(int layer, const int* ids, const float* topw, const __nv_bfloat16* shared_bf, const float* sh_as, const float* sh_bs, const float* sig, float* y, int M);
 extern "C" int qwen4_tf_moe_shared_bf_gw(int layer, const float* x, const int* ids, const float* topw, const __nv_bfloat16* shared_bf, const float* sh_as, const float* sh_bs, const float* gatew, float* sig, float* y, int M);
 extern "C" int qwen4_dense_fp8_mnk_preq_raw_bf16(const unsigned char* xq, const unsigned char* w, __nv_bfloat16* y, int M, int N, int K);
 extern "C" void qwen4_sub_begin(Persist* p, int code);
@@ -25,6 +28,9 @@ extern "C" void qwen4_sub_end(Persist* p);
 
 extern "C" int qwen4_tf_qsa_dense(const float* q, const __nv_bfloat16* k, const __nv_bfloat16* v, float* out, int pos, int rows);
 extern "C" int qwen4_tf_qsa_sparse(const float* q, const __nv_bfloat16* k, const __nv_bfloat16* v, const int* ids, float* out, int pos, int rows);
+extern "C" int qwen4_tf_qsa_dense_bf_fp8(const __nv_bfloat16* q_bf, const float* gate, const __nv_bfloat16* k, const __nv_bfloat16* v, unsigned char* out_xq, float* out_xs, int pos, int rows);
+extern "C" int qwen4_tf_qsa_sparse_bf_fp8(const __nv_bfloat16* q_bf, const float* gate, const __nv_bfloat16* k, const __nv_bfloat16* v, const int* ids, unsigned char* out_xq, float* out_xs, int pos, int rows);
+extern "C" int qwen4_dense_fp8_mnk_reuse(const unsigned char* w, const float* scale, float* y, int M, int N, int K);
 extern "C" void qwen4_gdn_bind_wide(Qwen4GdnCoreParams* p, float* base);
 extern "C" int qwen4_launch_gdn_wide(const Qwen4GdnCoreParams* params);
 extern "C" int qwen4_launch_gdn_wide_bf16_qkvz(const Qwen4GdnCoreParams* params, const __nv_bfloat16* qkvz_bf, const float* as, const float* bs);
@@ -1232,8 +1238,23 @@ static void moe_unified(Persist* p, Layer& L, int M) {
         }
     }
     do_cmp = 0;
+    bool moe_all_prepped = false;
+    __nv_bfloat16* moe_xbf = nullptr;
+    unsigned char* moe_xq_fp8 = nullptr;
+    float* moe_xs_fp8 = nullptr;
+    static float* g_se_gu_xs = nullptr;
+    if (M > 64 && !g_se_gu_xs) cudaMalloc(&g_se_gu_xs, 8192 * sizeof(float));
+    if (M > 64 && L.router.kind == 0 && L.se_gu.w && L.se_gu.kind == 1 && L.se_down.kind == 1 && g_se_gu_xs &&
+        qwen4_dense_bf16_get_xbuf(M, 2048, &moe_xbf) == 0 &&
+        qwen4_dense_fp8_get_xbuf(M, 2048, &moe_xq_fp8, &moe_xs_fp8) == 0 &&
+        qwen4_tf_moe_prep_all(li, p->bblock, L.se_gatew, p->bsig, moe_xbf, moe_xq_fp8, g_se_gu_xs, M) == 0) {
+        moe_all_prepped = true;
+    }
     qwen4_sub_begin(p, 121);
-    gemm_cs(L.router, p->bblock, p->blogits, M);
+    if (moe_all_prepped && qwen4_dense_bf16_mnk_reuse((const unsigned short*)L.router.w, p->blogits, M, L.router.N, L.router.K) == 0) {
+    } else {
+        gemm_cs(L.router, p->bblock, p->blogits, M);
+    }
     qwen4_sub_end(p);
     qwen4_sub_begin(p, 122);
     bool se_bf_fused = false;
@@ -1246,9 +1267,15 @@ static void moe_unified(Persist* p, Layer& L, int M) {
     float* se_mid_xs_tmp = nullptr;
     const float* gu_xs = nullptr;
     __nv_bfloat16* se_gu_bf = reinterpret_cast<__nv_bfloat16*>(p->bsh_gu);
-    if (M > 64 && L.se_gu.w && L.se_gu.kind == 1 && L.se_down.kind == 1 && g_se_mid_xs &&
-        gemm_cs_raw_bf16(L.se_gu, p->bblock, se_gu_bf, &gu_xs, M) &&
-        qwen4_dense_fp8_get_xbuf(M, 512, &se_mid_xq, &se_mid_xs_tmp) == 0) {
+    bool se_gu_ok = false;
+    if (moe_all_prepped && qwen4_dense_fp8_mnk_preq_raw_bf16(moe_xq_fp8, L.se_gu.w, se_gu_bf, M, L.se_gu.N, L.se_gu.K) == 0) {
+        gu_xs = g_se_gu_xs;
+        se_gu_ok = true;
+    } else if (M > 64 && L.se_gu.w && L.se_gu.kind == 1 && L.se_down.kind == 1 && g_se_mid_xs &&
+               gemm_cs_raw_bf16(L.se_gu, p->bblock, se_gu_bf, &gu_xs, M)) {
+        se_gu_ok = true;
+    }
+    if (se_gu_ok && g_se_mid_xs && qwen4_dense_fp8_get_xbuf(M, 512, &se_mid_xq, &se_mid_xs_tmp) == 0) {
         silu_mul_scaled_bf_quant_fp8_k<<<M, 128, 0, cudaStreamPerThread>>>(
             se_gu_bf, gu_xs, L.se_gu.scales, se_mid_xq, g_se_mid_xs, M);
         if (qwen4_dense_fp8_mnk_preq_raw_bf16(se_mid_xq, L.se_down.w, se_bf_buf, M, L.se_down.N, L.se_down.K) == 0) {
@@ -1290,7 +1317,9 @@ static void moe_unified(Persist* p, Layer& L, int M) {
     if (g_brane_exp_hist) brane_record_hist_kernel<<<M, 8>>>(p->moe_ids, g_brane_exp_hist + li * kExperts);
     qwen4_sub_end(p);
     qwen4_sub_begin(p, 124);
-    if (se_bf_fused && se_gw_fused &&
+    if (moe_all_prepped && se_bf_fused &&
+        qwen4_tf_moe_shared_bf_prepped(li, p->moe_ids, p->moe_wt, se_bf_buf, se_xscale, L.se_down.scales, p->bsig, p->bmoe, M) == 0) {
+    } else if (se_bf_fused && se_gw_fused &&
         qwen4_tf_moe_shared_bf_gw(li, p->bblock, p->moe_ids, p->moe_wt, se_bf_buf, se_xscale, L.se_down.scales, L.se_gatew, p->bsig, p->bmoe, M) == 0) {
     } else if (se_bf_fused && !se_gw_fused &&
                qwen4_tf_moe_shared_bf(li, p->bblock, p->moe_ids, p->moe_wt, se_bf_buf, se_xscale, L.se_down.scales, p->bsig, p->bmoe, M) == 0) {
@@ -1640,16 +1669,121 @@ static void run_hc_bf(Persist* p, const __nv_bfloat16* h, const float* block, co
     qwen4_sub_end(p);
 }
 
+
+__global__ void __launch_bounds__(256)
+qsa_prep_fused_bf_k(
+    const __nv_bfloat16* __restrict__ qkv_bf,
+    const float* __restrict__ as,
+    const float* __restrict__ bs,
+    const float* __restrict__ q_norm,
+    const float* __restrict__ k_norm,
+    const float* __restrict__ rope,
+    const int* __restrict__ dpos,
+    __nv_bfloat16* __restrict__ qbf_out,
+    float* __restrict__ gh_out,
+    __nv_bfloat16* __restrict__ k_cache,
+    __nv_bfloat16* __restrict__ v_cache,
+    int M)
+{
+    const int blk = (int)blockIdx.x;
+    const int m = (int)blockIdx.y;
+    if (m >= M) return;
+    const int d = (int)threadIdx.x;
+    const int lane = d & 31;
+    const int warp = d >> 5;
+    const float a = as[m];
+    const int pos = *dpos + m;
+    const float* cos = rope + (size_t)pos * 64;
+    const float* sin = cos + 32;
+
+    __shared__ float sm[8];
+    __shared__ float tmp[256];
+
+    if (blk < 16) {
+        const int h = blk;
+        const int q_col = h * 512 + d;
+        const int g_col = q_col + 256;
+        const float qv = __bfloat162float(qkv_bf[(size_t)m * 9216 + q_col]) * a * bs[q_col];
+        const float gv = __bfloat162float(qkv_bf[(size_t)m * 9216 + g_col]) * a * bs[g_col];
+        gh_out[(size_t)m * 4096 + h * 256 + d] = gv;
+
+        float ss = qv * qv;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+        if (lane == 0) sm[warp] = ss;
+        __syncthreads();
+        if (warp == 0) {
+            float v = (lane < 8) ? sm[lane] : 0.f;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+            if (lane == 0) sm[0] = rsqrtf(v * (1.f / 256.f) + 1e-6f);
+        }
+        __syncthreads();
+        const float qn = qv * sm[0] * (1.f + q_norm[d]);
+        tmp[d] = qn;
+        __syncthreads();
+
+        float out_v = qn;
+        if (d < 32) {
+            out_v = tmp[d] * cos[d] - tmp[d + 32] * sin[d];
+        } else if (d < 64) {
+            int k = d - 32;
+            out_v = tmp[d] * cos[k] + tmp[k] * sin[k];
+        }
+        qbf_out[(size_t)m * 4096 + h * 256 + d] = __float2bfloat16(out_v);
+    } else {
+        const int kh = blk - 16;
+        const int k_col = 8192 + kh * 256 + d;
+        const int v_col = 8704 + kh * 256 + d;
+        const float kv = __bfloat162float(qkv_bf[(size_t)m * 9216 + k_col]) * a * bs[k_col];
+        const float vv = __bfloat162float(qkv_bf[(size_t)m * 9216 + v_col]) * a * bs[v_col];
+        v_cache[(size_t)pos * 512 + kh * 256 + d] = __float2bfloat16(vv);
+
+        float ss = kv * kv;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+        if (lane == 0) sm[warp] = ss;
+        __syncthreads();
+        if (warp == 0) {
+            float v = (lane < 8) ? sm[lane] : 0.f;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+            if (lane == 0) sm[0] = rsqrtf(v * (1.f / 256.f) + 1e-6f);
+        }
+        __syncthreads();
+        const float kn = kv * sm[0] * (1.f + k_norm[d]);
+        tmp[d] = kn;
+        __syncthreads();
+
+        float out_k = kn;
+        if (d < 32) {
+            out_k = tmp[d] * cos[d] - tmp[d + 32] * sin[d];
+        } else if (d < 64) {
+            int k = d - 32;
+            out_k = tmp[d] * cos[k] + tmp[k] * sin[k];
+        }
+        k_cache[(size_t)pos * 512 + kh * 256 + d] = __float2bfloat16(out_k);
+    }
+}
+
 static void run_qsa(Persist* p, Layer& L, int pos_start, int M) {
     qwen4_sub_begin(p, 130);
     const float* bq_p = p->bq;
     float* bk_p = p->bk;
     const float* bv_p = p->bv;
     bool qsa_split_done = false;
+    bool qsa_bf_prep_done = false;
+    __nv_bfloat16* qbf_direct = reinterpret_cast<__nv_bfloat16*>(p->bqrope);
     if (L.qsa_qkv.w) {
         const float* xscale = nullptr;
         __nv_bfloat16* qsa_bf_buf = reinterpret_cast<__nv_bfloat16*>(p->bqsa_qkv);
-        if (gemm_cs_raw_bf16(L.qsa_qkv, p->bblock, qsa_bf_buf, &xscale, M)) {
+        if (M > 64 && !p->save_snaps && gemm_cs_raw_bf16(L.qsa_qkv, p->bblock, qsa_bf_buf, &xscale, M)) {
+            qsa_prep_fused_bf_k<<<dim3(18, M), 256, 0, cudaStreamPerThread>>>(
+                qsa_bf_buf, xscale, L.qsa_qkv.scales, L.q_norm, L.k_norm, p->rope, g_dpos,
+                qbf_direct, p->bqgate, L.k_cache, L.v_cache, M);
+            qsa_split_done = true;
+            qsa_bf_prep_done = true;
+        } else if (gemm_cs_raw_bf16(L.qsa_qkv, p->bblock, qsa_bf_buf, &xscale, M)) {
             split_qsa_qkv_gate_scaled_bf4<<<dim3((2304 + 255) / 256, M), 256, 0, cudaStreamPerThread>>>(
                 qsa_bf_buf, xscale, L.qsa_qkv.scales, p->bqrope, p->bqgate, p->bk, p->bv, M);
             qsa_split_done = true;
@@ -1669,15 +1803,23 @@ static void run_qsa(Persist* p, Layer& L, int pos_start, int M) {
         gemm_cs(L.k, p->bblock, p->bk, M);
         gemm_cs(L.v, p->bblock, p->bv, M);
     }
-    if (L.idx_qk.w) gemm_cs(L.idx_qk, p->bblock, p->bidx, M);
-    if (!qsa_split_done) qsa_split_m_kernel<<<dim3(16, M), 256>>>(bq_p, p->bqrope, p->bqgate, M);
-    rms_rope_m_kernel<<<dim3(16, M), 256>>>(p->bqrope, L.q_norm, p->rope, g_dpos, 4096, M);
-    if (M >= 64 && !p->save_snaps) {
-        rms_rope_k_cache_write_m_kernel<<<dim3(2, M), 256, 0, cudaStreamPerThread>>>(
-            bk_p, bv_p, L.k_norm, p->rope, L.k_cache, L.v_cache, g_dpos, M);
-    } else {
-        rms_rope_m_kernel<<<dim3(2, M), 256>>>(bk_p, L.k_norm, p->rope, g_dpos, 512, M);
-        cache_write_m_kernel<<<dim3(2, M), 256>>>(bk_p, bv_p, L.k_cache, L.v_cache, g_dpos, M);
+    if (L.idx_qk.w) {
+        if (qsa_bf_prep_done && L.idx_qk.kind == 1 && L.idx_qk.scales &&
+            qwen4_dense_fp8_mnk_reuse(L.idx_qk.w, L.idx_qk.scales, p->bidx, M, L.idx_qk.N, L.idx_qk.K) == 0) {
+        } else {
+            gemm_cs(L.idx_qk, p->bblock, p->bidx, M);
+        }
+    }
+    if (!qsa_bf_prep_done) {
+        if (!qsa_split_done) qsa_split_m_kernel<<<dim3(16, M), 256>>>(bq_p, p->bqrope, p->bqgate, M);
+        rms_rope_m_kernel<<<dim3(16, M), 256>>>(p->bqrope, L.q_norm, p->rope, g_dpos, 4096, M);
+        if (M >= 64 && !p->save_snaps) {
+            rms_rope_k_cache_write_m_kernel<<<dim3(2, M), 256, 0, cudaStreamPerThread>>>(
+                bk_p, bv_p, L.k_norm, p->rope, L.k_cache, L.v_cache, g_dpos, M);
+        } else {
+            rms_rope_m_kernel<<<dim3(2, M), 256>>>(bk_p, L.k_norm, p->rope, g_dpos, 512, M);
+            cache_write_m_kernel<<<dim3(2, M), 256>>>(bk_p, bv_p, L.k_cache, L.v_cache, g_dpos, M);
+        }
     }
     qwen4_sub_end(p);
     qwen4_sub_begin(p, 131);
@@ -1713,33 +1855,49 @@ static void run_qsa(Persist* p, Layer& L, int pos_start, int M) {
                         p->idx_scores, p->idx_blocks, p->idx_exp, g_dpos, sub_base, sc), "qsa-topk");
                     qwen4_sub_end(p);
                     qwen4_sub_begin(p, 132);
-                    ck_launch(qwen4_tf_qsa_sparse(
-                        p->bqrope + (size_t)sub_base * 4096, L.k_cache, L.v_cache, p->idx_exp + (size_t)sub_base * 2052,
-                        p->bncore + (size_t)sub_base * 4096, pos_start + sub_base, sc), "tf-qsa-sparse");
-                    if (qsa_direct_fp8) {
-                        qsa_sigmoid_mul_quant_fp8_k<<<sc, 256, 0, cudaStreamPerThread>>>(
-                            p->bqgate + (size_t)sub_base * 4096, p->bncore + (size_t)sub_base * 4096,
-                            qsa_out_xq + (size_t)sub_base * 4096, qsa_out_xs + sub_base, sc);
+                    if (qsa_bf_prep_done && qsa_direct_fp8) {
+                        ck_launch(qwen4_tf_qsa_sparse_bf_fp8(
+                            qbf_direct + (size_t)sub_base * 4096, p->bqgate + (size_t)sub_base * 4096,
+                            L.k_cache, L.v_cache, p->idx_exp + (size_t)sub_base * 2052,
+                            qsa_out_xq + (size_t)sub_base * 4096, qsa_out_xs + sub_base,
+                            pos_start + sub_base, sc), "tf-qsa-sparse-bf");
                     } else {
-                        sigmoid_mul_vec_kernel<<<(sc * 4096 + 255) / 256, 256>>>(
-                            p->bqgate + (size_t)sub_base * 4096, p->bncore + (size_t)sub_base * 4096,
-                            p->bahead + (size_t)sub_base * 4096, sc * 4096);
+                        ck_launch(qwen4_tf_qsa_sparse(
+                            p->bqrope + (size_t)sub_base * 4096, L.k_cache, L.v_cache, p->idx_exp + (size_t)sub_base * 2052,
+                            p->bncore + (size_t)sub_base * 4096, pos_start + sub_base, sc), "tf-qsa-sparse");
+                        if (qsa_direct_fp8) {
+                            qsa_sigmoid_mul_quant_fp8_k<<<sc, 256, 0, cudaStreamPerThread>>>(
+                                p->bqgate + (size_t)sub_base * 4096, p->bncore + (size_t)sub_base * 4096,
+                                qsa_out_xq + (size_t)sub_base * 4096, qsa_out_xs + sub_base, sc);
+                        } else {
+                            sigmoid_mul_vec_kernel<<<(sc * 4096 + 255) / 256, 256>>>(
+                                p->bqgate + (size_t)sub_base * 4096, p->bncore + (size_t)sub_base * 4096,
+                                p->bahead + (size_t)sub_base * 4096, sc * 4096);
+                        }
                     }
                     qwen4_sub_end(p);
                 }
             } else {
                 qwen4_sub_begin(p, 132);
-                ck_launch(qwen4_tf_qsa_dense(
-                    p->bqrope + (size_t)base * 4096, L.k_cache, L.v_cache,
-                    p->bncore + (size_t)base * 4096, pos_start + base, count), "tf-qsa-dense");
-                if (qsa_direct_fp8) {
-                    qsa_sigmoid_mul_quant_fp8_k<<<count, 256, 0, cudaStreamPerThread>>>(
-                        p->bqgate + (size_t)base * 4096, p->bncore + (size_t)base * 4096,
-                        qsa_out_xq + (size_t)base * 4096, qsa_out_xs + base, count);
+                if (qsa_bf_prep_done && qsa_direct_fp8) {
+                    ck_launch(qwen4_tf_qsa_dense_bf_fp8(
+                        qbf_direct + (size_t)base * 4096, p->bqgate + (size_t)base * 4096,
+                        L.k_cache, L.v_cache,
+                        qsa_out_xq + (size_t)base * 4096, qsa_out_xs + base,
+                        pos_start + base, count), "tf-qsa-dense-bf");
                 } else {
-                    sigmoid_mul_vec_kernel<<<(count * 4096 + 255) / 256, 256>>>(
-                        p->bqgate + (size_t)base * 4096, p->bncore + (size_t)base * 4096,
-                        p->bahead + (size_t)base * 4096, count * 4096);
+                    ck_launch(qwen4_tf_qsa_dense(
+                        p->bqrope + (size_t)base * 4096, L.k_cache, L.v_cache,
+                        p->bncore + (size_t)base * 4096, pos_start + base, count), "tf-qsa-dense");
+                    if (qsa_direct_fp8) {
+                        qsa_sigmoid_mul_quant_fp8_k<<<count, 256, 0, cudaStreamPerThread>>>(
+                            p->bqgate + (size_t)base * 4096, p->bncore + (size_t)base * 4096,
+                            qsa_out_xq + (size_t)base * 4096, qsa_out_xs + base, count);
+                    } else {
+                        sigmoid_mul_vec_kernel<<<(count * 4096 + 255) / 256, 256>>>(
+                            p->bqgate + (size_t)base * 4096, p->bncore + (size_t)base * 4096,
+                            p->bahead + (size_t)base * 4096, count * 4096);
+                    }
                 }
                 qwen4_sub_end(p);
             }

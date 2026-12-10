@@ -581,6 +581,16 @@ extern "C" int qwen4_dense_bf16_mnk_reuse(const unsigned short* w, float* y, int
     return lt_run(w, g_xbf, y);
 }
 
+extern "C" int qwen4_dense_fp8_mnk_reuse(
+    const unsigned char* w, const float* scale, float* y, int M, int N, int K) {
+    if (M < 64 || M > 8192 || N < 1 || K < 16 || (K & 15) || !g_xq || !g_xs) return 1;
+    int rc = lt_ready(2, M, N, K, CUDA_R_8F_E4M3, CUDA_R_8F_E4M3);
+    if (rc) return rc;
+    rc = lt_run(w, g_xq, y);
+    if (rc) return rc;
+    return launch_scale_outer(y, g_xs, scale, M, N);
+}
+
 extern "C" int qwen4_dense_fp8_mnk_reuse_raw_bf16(
     const unsigned char* w, __nv_bfloat16* y, const float** x_scale_out, int M, int N, int K) {
     if (M < 64 || M > 8192 || N < 1 || K < 16 || (K & 15) || !g_xq || !g_xs) return 1;
@@ -590,6 +600,19 @@ extern "C" int qwen4_dense_fp8_mnk_reuse_raw_bf16(
     if (rc) return rc;
     if (x_scale_out) *x_scale_out = g_xs;
     return (int)cudaGetLastError();
+}
+
+extern "C" int qwen4_dense_bf16_get_xbuf(int M, int K, __nv_bfloat16** xbf_out) {
+    if (M < 1 || M > 8192 || K < 16) return 1;
+    size_t n = (size_t)M * (size_t)K;
+    if (n > g_xbn) {
+        size_t alloc_n = n < (8192ull * 8192) ? (8192ull * 8192) : n;
+        if (g_xbf) cudaFree(g_xbf);
+        if (cudaMalloc(&g_xbf, alloc_n * sizeof(__nv_bfloat16)) != cudaSuccess) return 3;
+        g_xbn = alloc_n;
+    }
+    *xbf_out = g_xbf;
+    return 0;
 }
 
 extern "C" int qwen4_dense_fp8_get_xbuf(int M, int K, unsigned char** xq_out, float** xs_out) {

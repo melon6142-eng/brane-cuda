@@ -367,6 +367,16 @@ __global__ void hc_scale_silu_quant_bf_wide(
 /* ---- BF16 residual-stream variant (Sprint 3B) ----
    Same math as hc_combine_norm_quant_wide (fp32 internal accumulation, bf16
    I/O on the residual stream only). uint2-vectorized bf16 load/store. */
+
+static __device__ __forceinline__ uint2 ld_cs_u2_hc(const void* ptr) {
+    uint2 v;
+    asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+    return v;
+}
+static __device__ __forceinline__ void st_cs_u2_hc(void* ptr, uint2 v) {
+    asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};" :: "l"(ptr), "r"(v.x), "r"(v.y) : "memory");
+}
+
 __global__ void hc_combine_norm_quant_wide_bf(
     Qwen4HcParamsBf p, unsigned char* __restrict__ xn_q, __nv_bfloat16* __restrict__ xn_bf, float* __restrict__ xn_s) {
     const int m = (int)blockIdx.x;
@@ -390,7 +400,7 @@ __global__ void hc_combine_norm_quant_wide_bf(
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         int base = i * 512 + t * 4;
-        uint2 raw = *reinterpret_cast<const uint2*>(src + base);
+        uint2 raw = ld_cs_u2_hc(src + base);
         float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
         float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
         float4 bv = p.has_prev ? *reinterpret_cast<const float4*>(blk + base) : make_float4(0.f, 0.f, 0.f, 0.f);
@@ -408,7 +418,7 @@ __global__ void hc_combine_norm_quant_wide_bf(
         uint2 out_u;
         out_u.x = *reinterpret_cast<const unsigned int*>(&o0);
         out_u.y = *reinterpret_cast<const unsigned int*>(&o1);
-        *reinterpret_cast<uint2*>(hout + base) = out_u;
+        st_cs_u2_hc(hout + base, out_u);
     }
     for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
     __shared__ float smem[4][4];
@@ -540,6 +550,170 @@ __global__ void hc_combine_norm_wide_bf(Qwen4HcParamsBf p) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             xn_dst[base + j] = hv[i * 4 + j] * inv_s;
+        }
+    }
+}
+
+
+static __device__ __forceinline__ void mma16n8k32_hc_v4(
+    float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__global__ void __launch_bounds__(128, 2)
+hc_up_mix_fp8_wide_bf_k(
+    const unsigned char* __restrict__ lq,
+    const float* __restrict__ ls,
+    const unsigned char* __restrict__ w_up,
+    const float* __restrict__ s_up,
+    const __nv_bfloat16* __restrict__ xn_bf,
+    float* __restrict__ y_out,
+    int M)
+{
+    __shared__ __align__(16) uint8_t xs[128 * 256];
+    __shared__ __align__(16) uint8_t ws[2][16 * 256];
+    __shared__ __align__(16) __nv_bfloat16 xns[4][32][16];
+
+    const int lane = (int)threadIdx.x;
+    const int warp = (int)threadIdx.y;
+    const int tid = warp * 32 + lane;
+    const int d0 = (int)blockIdx.x * 16;
+    const int m_cta = (int)blockIdx.y * 128;
+    if (d0 >= 2048 || m_cta >= M) return;
+
+    for (int i = tid; i < (128 * 256) / 16; i += 128) {
+        int off = i << 4;
+        int m_rel = off >> 8;
+        int k = off & 255;
+        int m = m_cta + m_rel;
+        uint4 xv = (m < M)
+            ? *reinterpret_cast<const uint4*>(lq + (size_t)m * 256 + k)
+            : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(xs + off) = xv;
+    }
+
+    auto load_ws = [&](int s, int buf) {
+        int sbase = s * 2048;
+        for (int i = tid; i < (16 * 256) / 16; i += 128) {
+            int rr = i >> 4;
+            int k16 = i & 15;
+            uint4 wv = *reinterpret_cast<const uint4*>(w_up + (size_t)(sbase + d0 + rr) * 256 + (k16 << 4));
+            *reinterpret_cast<uint4*>(ws[buf] + (i << 4)) = wv;
+        }
+    };
+
+    load_ws(0, 0);
+    __syncthreads();
+
+    const int group = lane >> 2;
+    const int t = lane & 3;
+    const int r0 = d0 + group;
+    const int r1 = r0 + 8;
+    const int m_warp = m_cta + warp * 32;
+    const uint8_t* xs_w = xs + warp * 32 * 256;
+
+    float mix[4][4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        mix[c][0] = 0.f; mix[c][1] = 0.f; mix[c][2] = 0.f; mix[c][3] = 0.f;
+    }
+
+    float sx0[4], sx1[4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        int col0 = m_warp + c * 8 + t * 2;
+        int col1 = col0 + 1;
+        sx0[c] = (col0 < M) ? ls[col0] : 0.f;
+        sx1[c] = (col1 < M) ? ls[col1] : 0.f;
+    }
+
+    const int xn_r = lane >> 1;
+    const int xn_h = (lane & 1) * 8;
+
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        int buf = s & 1;
+        if (s + 1 < 4) load_ws(s + 1, buf ^ 1);
+        int sbase = s * 2048;
+
+        // Coalesced 16-byte uint4 loads of xn_bf[m_warp + 0..31, sbase + d0..d0+15]
+        for (int half = 0; half < 2; ++half) {
+            int rr = half * 16 + xn_r;
+            int gm = m_warp + rr;
+            uint4 xv = (gm < M)
+                ? *reinterpret_cast<const uint4*>(xn_bf + (size_t)gm * 8192 + sbase + d0 + xn_h)
+                : make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(&xns[warp][rr][xn_h]) = xv;
+        }
+        __syncwarp();
+
+        float slo = s_up[sbase + r0];
+        float shi = s_up[sbase + r1];
+        float g[4][4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            g[c][0] = 0.f; g[c][1] = 0.f; g[c][2] = 0.f; g[c][3] = 0.f;
+        }
+        const uint8_t* cur_ws = ws[buf];
+#pragma unroll
+        for (int k0 = 0; k0 < 256; k0 += 32) {
+            const uint8_t* ra = cur_ws + group * 256 + k0;
+            const uint8_t* rb = cur_ws + (group + 8) * 256 + k0;
+            uint32_t a0 = *reinterpret_cast<const uint32_t*>(ra + t * 4);
+            uint32_t a1 = *reinterpret_cast<const uint32_t*>(rb + t * 4);
+            uint32_t a2 = *reinterpret_cast<const uint32_t*>(ra + 16 + t * 4);
+            uint32_t a3 = *reinterpret_cast<const uint32_t*>(rb + 16 + t * 4);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const uint8_t* xb = xs_w + (c * 8 + group) * 256 + k0;
+                uint32_t b0 = *reinterpret_cast<const uint32_t*>(xb + t * 4);
+                uint32_t b1 = *reinterpret_cast<const uint32_t*>(xb + 16 + t * 4);
+                mma16n8k32_hc_v4(g[c], a0, a1, a2, a3, b0, b1);
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            int rel0 = c * 8 + t * 2;
+            int rel1 = rel0 + 1;
+            float x0 = __bfloat162float(xns[warp][rel0][group]);
+            float x2 = __bfloat162float(xns[warp][rel0][group + 8]);
+            float x1 = __bfloat162float(xns[warp][rel1][group]);
+            float x3 = __bfloat162float(xns[warp][rel1][group + 8]);
+            mix[c][0] += (1.f / (1.f + expf(-(g[c][0] * slo * sx0[c])))) * x0;
+            mix[c][2] += (1.f / (1.f + expf(-(g[c][2] * shi * sx0[c])))) * x2;
+            mix[c][1] += (1.f / (1.f + expf(-(g[c][1] * slo * sx1[c])))) * x1;
+            mix[c][3] += (1.f / (1.f + expf(-(g[c][3] * shi * sx1[c])))) * x3;
+        }
+        if (s + 1 < 4) __syncthreads();
+    }
+
+    __syncthreads();
+    float (*ys)[32][16] = reinterpret_cast<float (*)[32][16]>(xs);
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        int rel0 = c * 8 + t * 2;
+        int rel1 = rel0 + 1;
+        ys[warp][rel0][group]     = 0.25f * mix[c][0];
+        ys[warp][rel0][group + 8] = 0.25f * mix[c][2];
+        ys[warp][rel1][group]     = 0.25f * mix[c][1];
+        ys[warp][rel1][group + 8] = 0.25f * mix[c][3];
+    }
+    __syncwarp();
+
+    // Coalesced float4 stores to y_out
+    const int yr_base = lane >> 2;
+    const int yc4 = (lane & 3) * 4;
+#pragma unroll
+    for (int sub = 0; sub < 4; ++sub) {
+        int rr = sub * 8 + yr_base;
+        int gm = m_warp + rr;
+        if (gm < M) {
+            *reinterpret_cast<float4*>(y_out + (size_t)gm * 2048 + d0 + yc4) =
+                *reinterpret_cast<const float4*>(&ys[warp][rr][yc4]);
         }
     }
 }
