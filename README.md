@@ -47,18 +47,20 @@ BRANE_PREFIX_MAX_SAVE_TOKENS=135168 \
   --adaptive-depth --lm-head a4
 ```
 
-## SparkModelBench Performance (`1x NVIDIA DGX Spark GB10`, TP=1)
+## Verified SparkModelBench v7 Receipt (`1x NVIDIA DGX Spark GB10`, TP=1)
+
+Full 7-lane receipt stored in [`results/sparkmodelbench-v7/CARD.md`](results/sparkmodelbench-v7/CARD.md) and [`results/sparkmodelbench-v7/rigmark.card.txt`](results/sparkmodelbench-v7/rigmark.card.txt):
 
 - **Single-Stream Decode (15/15 RigMark gates)**:
-  - **Prose**: **102.3 tok/s** (`101.1-103.4 tok/s`, 5/5)
-  - **Code**: **167.1 tok/s** (`154.7-171.0 tok/s`, 5/5)
-  - **Structured JSON**: **230.6 tok/s** (`195.7-248.4 tok/s`, 5/5)
-- **Concurrent Code Generation**: **C1 148.3** · **C2 192.0** · **C4 280.0** · **C8 347.4 tok/s** (peak `361.6 tok/s`)
-- **Staggered C4**: **22.62 s** median wall (`22.43 s` best, `1.33 s` longest visible gap, 4/4 full streams)
+  - **Prose**: **102.32 tok/s** (`101.1-103.4 tok/s`, 5/5)
+  - **Code**: **167.12 tok/s** (`154.7-171.0 tok/s`, 5/5)
+  - **Structured JSON**: **230.59 tok/s** (`195.7-248.4 tok/s`, 5/5)
+- **Concurrent Code Generation**: **C1 147.62** · **C2 208.74** · **C4 277.86** · **C8 347.86 tok/s** (peak `361.1 tok/s`)
+- **Staggered C4**: **22.48 s** median wall (`22.27 s` best, `1.34 s` longest visible gap, 4/4 full streams)
 - **Prefill (5/5 depths: 8K / 32K / 64K / 128K / 256K)**:
-  - Cold: **5,148 / 4,926 / 4,714 / 4,375 / 3,642 tok/s** (`0` cached tokens)
-  - Warm prefix-cache replay (8K / 32K / 64K / 128K): **129.9k (`0.06s`) / 431.0k (`0.08s`) / 718.8k (`0.09s`) / 1.24M tok/s (`0.11s`)**
-- **Distribution Fidelity (55,671 tokens)**: Short **1.32908** · Long 32K **0.61437** · Overall **0.92511 nats** (`non_finite = 0`)
+  - Cold: **5,148 / 4,948 / 4,757 / 4,410 / 3,684 tok/s** (`0` cached tokens)
+  - Warm prefix-cache replay (8K / 32K / 64K / 128K): **129.9k (`0.06s`) / 437.7k (`0.07s`) / 762.1k (`0.09s`) / 1.24M tok/s (`0.11s`)**
+- **Distribution Fidelity (55,671 tokens)**: Short **1.32908** · Long 32K **0.61526** · Overall **0.92562 nats** (`non_finite = 0`)
 - **Long-Context 2-Hop Needles (16K / 32K / 64K / 128K)**: **24/24 (100.0%)**
 - **RigMark Quality**: **10/12** tasks passed (4/4 coding, 3/3 tool-use, 3/3 evidence/retrieval)
 
