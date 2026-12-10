@@ -529,7 +529,7 @@ static void run_hc(Persist* p, const float* h, const float* block, const float* 
         qwen4_sub_end(p);
         return;
     }
-    if (down_fp8 && up_fp8 && M <= 32) {
+    if (down_fp8 && up_fp8 && M <= 64) {
         Qwen4HcParams hp{};
         hp.h_prev = h;
         hp.block_out = has_prev ? block : nullptr;

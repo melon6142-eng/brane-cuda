@@ -382,6 +382,44 @@ pub fn json_compact(v: &crate::Json) -> String {
     }
 }
 
+/// Serialize JSON matching Python `json.dumps(v, ensure_ascii=False)` default separators (`", "`, `": "`).
+pub fn json_python_dumps(v: &crate::Json) -> String {
+    match v {
+        crate::Json::Null => "null".to_string(),
+        crate::Json::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        crate::Json::Num(n) => {
+            if n.is_finite() && n.fract() == 0.0 && (-9007199254740992.0..=9007199254740992.0).contains(n) {
+                format!("{}", *n as i64)
+            } else if n.is_finite() {
+                format!("{n}")
+            } else {
+                "null".to_string()
+            }
+        }
+        crate::Json::Str(s) => json_escape(s),
+        crate::Json::Arr(items) => {
+            let mut out = String::from("[");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 { out.push_str(", "); }
+                out.push_str(&json_python_dumps(item));
+            }
+            out.push(']');
+            out
+        }
+        crate::Json::Obj(entries) => {
+            let mut out = String::from("{");
+            for (i, (k, val)) in entries.iter().enumerate() {
+                if i > 0 { out.push_str(", "); }
+                out.push_str(&json_escape(k));
+                out.push_str(": ");
+                out.push_str(&json_python_dumps(val));
+            }
+            out.push('}');
+            out
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedToolCall {
     pub name: String,

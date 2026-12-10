@@ -68,6 +68,19 @@ impl Tokenizer {
         Ok(ids)
     }
 
+    /// Encode text as plain data without recognizing special/control tokens (allow_special=False).
+    pub fn encode_plain(&self, text: &str) -> Result<Vec<u32>, String> {
+        let mut ids = Vec::new();
+        if text.is_empty() {
+            return Ok(ids);
+        }
+        for (start, end) in pretokens(text)? {
+            let bytes = text[start..end].as_bytes();
+            ids.extend(bpe(&self.ranks, bytes)?);
+        }
+        Ok(ids)
+    }
+
     pub fn decode(&self, ids: &[u32]) -> String {
         let mut pending = Vec::new();
         let mut out = String::new();

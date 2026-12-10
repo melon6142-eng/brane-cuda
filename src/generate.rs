@@ -1020,15 +1020,34 @@ static DECODE_PREFILL_CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new
 fn decode_prefill_cap_env() -> usize {
     *DECODE_PREFILL_CAP.get_or_init(|| {
         std::env::var("QWEN4_DECODE_PREFILL_CHUNK")
-            .ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(2048)
+            .ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(6144)
     })
 }
 
 static DECODE_ROUNDS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 fn decode_rounds_env() -> usize {
     *DECODE_ROUNDS.get_or_init(|| {
-        std::env::var("QWEN4_DECODE_ROUNDS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(4usize)
+        std::env::var("QWEN4_DECODE_ROUNDS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(1usize)
     })
+}
+
+static BATCH_K8_CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+fn batch_k8_cap_env() -> usize {
+    *BATCH_K8_CAP.get_or_init(|| {
+        std::env::var("QWEN4_BATCH_K8").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| (1..=7).contains(&v)).unwrap_or(3usize)
+    })
+}
+
+/// Multi-stream batch depth ladder: keeps verify M on 16-row MMA boundaries (B=1..2->7, B=3..4->3 [M<=16], B=5..8->1 [M<=16]).
+fn batch_k_cap(b_cnt: usize) -> usize {
+    let cap = draft_cap();
+    let c = match b_cnt {
+        0..=2 => cap,
+        3 | 4 => 3,
+        5..=12 => batch_k8_cap_env(),
+        _ => 1,
+    };
+    c.min(cap)
 }
 
 static EMA_BETA: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
@@ -1123,6 +1142,19 @@ fn adaptive_k_discrete(p: f64) -> usize {
     let k = adaptive_k(p).clamp(3, cap);
     let grid: &[usize] = if cap > 7 { &[3, 5, 7, 11, 15] } else { &[3, 5, 7] };
     grid.iter().copied().find(|&g| g >= k).map(|g| g.min(cap)).unwrap_or(3)
+}
+
+fn adaptive_k_for_batch(p: f64, b_cnt: usize) -> usize {
+    if b_cnt <= 2 {
+        return adaptive_k_discrete(p);
+    }
+    let cap_b = batch_k_cap(b_cnt);
+    if cap_b <= 2 {
+        return cap_b;
+    }
+    let k = adaptive_k(p).clamp(2, cap_b);
+    let grid: &[usize] = &[2, 3, 5, 7];
+    grid.iter().copied().find(|&g| g >= k).map(|g| g.min(cap_b)).unwrap_or(cap_b)
 }
 
 static GPU_TABLES_READY: AtomicBool = AtomicBool::new(false);
@@ -1375,7 +1407,7 @@ fn prefix_restore(p: *mut Persist, prompt: &[i64], kind: i32, req_salt: u64) -> 
 fn prefix_store(p: *mut Persist, tokens: &[i64], kind: i32, req_salt: u64) {
     let bytes = prefix_budget();
     let max_save_toks: usize = std::env::var("BRANE_PREFIX_MAX_SAVE_TOKENS")
-        .ok().and_then(|v| v.parse().ok()).unwrap_or(65536);
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(135168);
     if bytes == 0 || tokens.len() < 512 || tokens.len() > max_save_toks || tokens.len() % 64 != 0 { return; }
     let t_save = Instant::now();
     let meta = crate::prefix_cache::SlotMeta {
@@ -2026,7 +2058,7 @@ fn complete_ex(
         }
         let wall = Instant::now();
         let pos = seq.len();
-        if pos + k_step_max() >= 262144 {
+        if pos + k_step_max() >= SLOT0_MAX_SEQ {
             seq.push(next);
             let tt = Instant::now();
             let (outs, st) = step_chunk(p, map, &mut open, meta, &seq, pos, 1, 1, &mut embeds, &mut ples);
@@ -2574,34 +2606,114 @@ fn tool_param_types_of(body: &super::Json) -> HashMap<(String, String), String> 
     out
 }
 
-fn render_tools_block(tools: &[super::Json], out: &mut String) {
-    out.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
-    for tool in tools {
-        if let Some(fn_obj) = tool.get("function") {
-            if tool.get("type").and_then(|v| v.str()) == Some("function") {
-                out.push_str(&crate::serve::json_compact(tool));
-            } else {
-                out.push_str("{\"type\":\"function\",\"function\":");
-                out.push_str(&crate::serve::json_compact(fn_obj));
-                out.push('}');
-            }
-        } else {
-            out.push_str("{\"type\":\"function\",\"function\":");
-            out.push_str(&crate::serve::json_compact(tool));
-            out.push('}');
-        }
-        out.push('\n');
+const SLOT0_MAX_SEQ: usize = 262208;
+
+fn push_sp(tok: &Tokenizer, out: &mut Vec<u32>, text: &str) -> Result<(), String> {
+    if !text.is_empty() {
+        out.extend(tok.encode(text)?);
     }
-    out.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+    Ok(())
 }
 
-fn render_prompt_tool_calls(calls: &[super::Json], out: &mut String) {
+fn push_dt(tok: &Tokenizer, out: &mut Vec<u32>, text: &str) -> Result<(), String> {
+    if !text.is_empty() {
+        out.extend(tok.encode_plain(text)?);
+    }
+    Ok(())
+}
+
+fn json_id_str(v: &super::Json) -> Option<String> {
+    match v {
+        super::Json::Str(s) => Some(s.clone()),
+        super::Json::Num(n) if n.is_finite() => {
+            if n.fract() == 0.0 { Some(format!("{}", *n as i64)) } else { Some(format!("{n}")) }
+        }
+        _ => None,
+    }
+}
+
+/// Reorder each run of consecutive `tool` messages to match the preceding
+/// assistant's `tool_calls[].id` order (matching official `Qwen4ChatEncoder._reorder_tool_results`).
+fn reorder_tool_results<'a>(items: &'a [super::Json]) -> Vec<&'a super::Json> {
+    let mut out: Vec<&'a super::Json> = Vec::with_capacity(items.len());
+    let mut id_index: HashMap<String, usize> = HashMap::new();
+    let mut i = 0;
+    while i < items.len() {
+        let m = &items[i];
+        let role = m.get("role").and_then(|r| r.str()).unwrap_or("user");
+        if role == "assistant" {
+            id_index.clear();
+            if let Some(calls) = m.get("tool_calls").and_then(|c| c.arr()) {
+                for (idx, tc) in calls.iter().enumerate() {
+                    if let Some(cid) = tc.get("id").and_then(json_id_str) {
+                        id_index.entry(cid).or_insert(idx + 1);
+                    }
+                }
+            }
+            out.push(m);
+            i += 1;
+            continue;
+        }
+        if role != "tool" {
+            out.push(m);
+            i += 1;
+            continue;
+        }
+        let mut run: Vec<(usize, usize, &'a super::Json)> = Vec::new();
+        let mut off = 0usize;
+        let mut unresolved = false;
+        while i < items.len() && items[i].get("role").and_then(|r| r.str()) == Some("tool") {
+            let tm = &items[i];
+            let cid = tm.get("tool_call_id").or_else(|| tm.get("id")).and_then(json_id_str);
+            if let Some(pos) = cid.as_deref().and_then(|k| id_index.get(k).copied()) {
+                run.push((pos, off, tm));
+            } else {
+                unresolved = true;
+                run.push((usize::MAX, off, tm));
+            }
+            off += 1;
+            i += 1;
+        }
+        if !unresolved {
+            run.sort_by_key(|(pos, orig, _)| (*pos, *orig));
+        }
+        for (_, _, tm) in run {
+            out.push(tm);
+        }
+    }
+    out
+}
+
+fn render_tools_segments(tok: &Tokenizer, tools: &[super::Json], out: &mut Vec<u32>) -> Result<(), String> {
+    push_sp(tok, out, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")?;
+    for tool in tools {
+        let schema = if let Some(fn_obj) = tool.get("function") {
+            if tool.get("type").and_then(|v| v.str()) == Some("function") {
+                crate::serve::json_python_dumps(tool)
+            } else {
+                format!("{{\"type\": \"function\", \"function\": {}}}", crate::serve::json_python_dumps(fn_obj))
+            }
+        } else {
+            format!("{{\"type\": \"function\", \"function\": {}}}", crate::serve::json_python_dumps(tool))
+        };
+        push_dt(tok, out, &schema)?;
+        push_sp(tok, out, "\n")?;
+    }
+    push_sp(tok, out, "</tools>\n\nIf you choose to call a function, use exactly this format:\n")?;
+    push_sp(tok, out, "<tool_call>\n")?;
+    push_dt(tok, out, "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n")?;
+    push_sp(tok, out, "</tool_call>")?;
+    Ok(())
+}
+
+fn render_prompt_tool_calls_segments(tok: &Tokenizer, calls: &[super::Json], out: &mut Vec<u32>) -> Result<(), String> {
     for tc in calls {
         let fn_obj = tc.get("function").unwrap_or(tc);
         let name = fn_obj.get("name").and_then(|v| v.str()).unwrap_or("");
-        out.push_str("<tool_call>\n<function=");
-        out.push_str(name);
-        out.push_str(">\n");
+        let mut body = String::new();
+        body.push_str("<function=");
+        body.push_str(name);
+        body.push_str(">\n");
         let parsed_str;
         let args_entries = match fn_obj.get("arguments") {
             Some(super::Json::Obj(entries)) => Some(entries),
@@ -2620,21 +2732,30 @@ fn render_prompt_tool_calls(calls: &[super::Json], out: &mut String) {
         };
         if let Some(entries) = args_entries {
             for (k, v) in entries {
-                out.push_str("<parameter=");
-                out.push_str(k);
-                out.push_str(">\n");
+                body.push_str("<parameter=");
+                body.push_str(k);
+                body.push_str(">\n");
                 match v {
-                    super::Json::Str(sv) => out.push_str(sv),
-                    other => out.push_str(&crate::serve::json_compact(other)),
+                    super::Json::Str(sv) => body.push_str(sv),
+                    other => body.push_str(&crate::serve::json_python_dumps(other)),
                 }
-                out.push_str("\n</parameter>\n");
+                body.push_str("\n</parameter>\n");
             }
         }
-        out.push_str("</function>\n</tool_call>");
+        body.push_str("</function>\n");
+        push_sp(tok, out, "<tool_call>\n")?;
+        push_dt(tok, out, &body)?;
+        push_sp(tok, out, "</tool_call>")?;
     }
+    Ok(())
 }
 
-fn chat_prompt_text(body: &super::Json) -> (String, bool) {
+/// Segment-based chat encoder matching official `Qwen4ChatEncoder`:
+/// - `allow_special=True` (`push_sp`) ONLY for protocol scaffolding/delimiters
+/// - `allow_special=False` (`push_dt`) for all user/system/tool/assistant data, reasoning, and tool schemas
+/// - Python `json.dumps(..., ensure_ascii=False)` spacing in `<tools>` and non-string tool args
+/// - Consecutive `tool` messages reordered to match preceding assistant `tool_calls[].id`
+fn chat_prompt_ids(tok: &Tokenizer, body: &super::Json) -> Result<(Vec<u32>, bool), String> {
     let effort = body.get("reasoning_effort").and_then(|v| v.str()).map(|s| s.to_ascii_lowercase());
     let enable_thinking = body
         .get("chat_template_kwargs")
@@ -2655,16 +2776,18 @@ fn chat_prompt_text(body: &super::Json) -> (String, bool) {
             _ => "high",
         }
     };
-    let mut text = String::from("<|im_start|>system\nReasoning effort is set to ");
-    text.push_str(eff_label);
-    text.push('.');
+    let mut ids: Vec<u32> = Vec::with_capacity(256);
+    push_sp(tok, &mut ids, "<|im_start|>system\n")?;
+    push_dt(tok, &mut ids, &format!("Reasoning effort is set to {eff_label}."))?;
     if let Some(tools) = body.get("tools").and_then(|t| t.arr()) {
         if !tools.is_empty() {
-            render_tools_block(tools, &mut text);
+            push_sp(tok, &mut ids, "\n\n")?;
+            render_tools_segments(tok, tools, &mut ids)?;
         }
     }
-    text.push_str("<|im_end|>\n");
-    if let Some(items) = body.get("messages").and_then(|m| m.arr()) {
+    push_sp(tok, &mut ids, "<|im_end|>\n")?;
+    if let Some(raw_items) = body.get("messages").and_then(|m| m.arr()) {
+        let items = reorder_tool_results(raw_items);
         for message in items {
             let raw_role = message.get("role").and_then(|r| r.str()).unwrap_or("user");
             let role = if raw_role == "developer" { "system" } else { raw_role };
@@ -2672,35 +2795,35 @@ fn chat_prompt_text(body: &super::Json) -> (String, bool) {
             if role == "assistant" {
                 let r1 = extract_message_content(message.get("reasoning_content"));
                 let reasoning = if r1.is_empty() { extract_message_content(message.get("reasoning")) } else { r1 };
-                text.push_str("<|im_start|>assistant\n<think>");
-                text.push_str(reasoning.trim());
-                text.push_str("</think>");
-                text.push_str(content.trim());
+                push_sp(tok, &mut ids, "<|im_start|>assistant\n")?;
+                push_sp(tok, &mut ids, "<think>")?;
+                push_dt(tok, &mut ids, reasoning.trim())?;
+                push_sp(tok, &mut ids, "</think>")?;
+                push_dt(tok, &mut ids, content.trim())?;
                 if let Some(calls) = message.get("tool_calls").and_then(|c| c.arr()) {
                     if !calls.is_empty() {
-                        render_prompt_tool_calls(calls, &mut text);
+                        render_prompt_tool_calls_segments(tok, calls, &mut ids)?;
                     }
                 }
-                text.push_str("<|im_end|>\n");
+                push_sp(tok, &mut ids, "<|im_end|>")?;
+                push_sp(tok, &mut ids, "\n")?;
             } else if role == "tool" {
-                text.push_str("<|im_start|>tool\n");
-                text.push_str(&content);
-                text.push_str("\n<|im_end|>\n");
+                push_sp(tok, &mut ids, "<|im_start|>tool\n")?;
+                push_dt(tok, &mut ids, &content)?;
+                push_sp(tok, &mut ids, "\n<|im_end|>\n")?;
             } else {
-                text.push_str("<|im_start|>");
-                text.push_str(role);
-                text.push('\n');
-                text.push_str(&content);
-                text.push_str("<|im_end|>\n");
+                push_sp(tok, &mut ids, &format!("<|im_start|>{role}\n"))?;
+                push_dt(tok, &mut ids, &content)?;
+                push_sp(tok, &mut ids, "<|im_end|>\n")?;
             }
         }
     }
+    push_sp(tok, &mut ids, "<|im_start|>assistant\n")?;
+    push_sp(tok, &mut ids, "<think>")?;
     if no_thinking {
-        text.push_str("<|im_start|>assistant\n<think></think>");
-    } else {
-        text.push_str("<|im_start|>assistant\n<think>");
+        push_sp(tok, &mut ids, "</think>")?;
     }
-    (text, no_thinking)
+    Ok((ids, no_thinking))
 }
 
 fn parse_prompt_ids(val: Option<&super::Json>) -> Option<Vec<i64>> {
@@ -2740,14 +2863,14 @@ fn extract_completion_prompt(val: Option<&super::Json>) -> (String, Option<Vec<i
 }
 
 fn handle_tokenize_req(sock: &mut TcpStream, body: &super::Json, tok: &Tokenizer) {
-    let prompt_str = if let Some(p) = body.get("prompt").and_then(|p| p.str()) {
-        p.to_string()
+    let ids_res = if let Some(p) = body.get("prompt").and_then(|p| p.str()) {
+        tok.encode(p)
     } else if body.get("messages").is_some() {
-        chat_prompt_text(body).0
+        chat_prompt_ids(tok, body).map(|(ids, _)| ids)
     } else {
-        String::new()
+        Ok(Vec::new())
     };
-    let ids = match tok.encode(&prompt_str) {
+    let ids = match ids_res {
         Ok(ids) => ids,
         Err(err) => { crate::serve::write_error(sock, "400 Bad Request", &err); return; }
     };
@@ -2799,23 +2922,26 @@ fn handle_client(
         crate::serve::write_error(&mut sock, "404 Not Found", "unknown path");
         return;
     }
-    let ((prompt_text, prompt_ids), no_thinking) = if completion {
-        (extract_completion_prompt(body.get("prompt")), false)
+    let (ids, no_thinking) = if completion {
+        let (prompt_text, prompt_ids) = extract_completion_prompt(body.get("prompt"));
+        let ids = if let Some(v) = prompt_ids {
+            v
+        } else {
+            match tok.encode(&prompt_text) {
+                Ok(ids) => ids.into_iter().map(|x| x as i64).collect::<Vec<_>>(),
+                Err(err) => { crate::serve::write_error(&mut sock, "400 Bad Request", &err); return; }
+            }
+        };
+        (ids, false)
     } else {
-        let (pt, nt) = chat_prompt_text(&body);
-        ((pt, None), nt)
+        match chat_prompt_ids(tok, &body) {
+            Ok((ids, nt)) => (ids.into_iter().map(|x| x as i64).collect::<Vec<_>>(), nt),
+            Err(err) => { crate::serve::write_error(&mut sock, "400 Bad Request", &err); return; }
+        }
     };
     let tool_param_types = if chat { tool_param_types_of(&body) } else { HashMap::new() };
     let ignore_eos = json_bool(body.get("ignore_eos"));
     let req_salt = salt_hash(body.get("cache_salt").and_then(|v| v.str()));
-    let ids = if let Some(v) = prompt_ids {
-        v
-    } else {
-        match tok.encode(&prompt_text) {
-            Ok(ids) => ids.into_iter().map(|x| x as i64).collect::<Vec<_>>(),
-            Err(err) => { crate::serve::write_error(&mut sock, "400 Bad Request", &err); return; }
-        }
-    };
     if ids.is_empty() {
         crate::serve::write_error(&mut sock, "400 Bad Request", "empty prompt");
         return;
@@ -3057,21 +3183,25 @@ fn serve_client_conn(
         crate::serve::write_error(&mut sock, "404 Not Found", "unknown path");
         return;
     }
-    let ((prompt_text, prompt_ids), no_thinking) = if completion {
-        (extract_completion_prompt(body.get("prompt")), false)
+    let (prompt_ids, no_thinking) = if completion {
+        let (prompt_text, prompt_ids) = extract_completion_prompt(body.get("prompt"));
+        let ids = match prompt_ids {
+            Some(v) if !v.is_empty() => v,
+            Some(_) => { crate::serve::write_error(&mut sock, "400 Bad Request", "empty prompt"); return; }
+            None if prompt_text.is_empty() => { crate::serve::write_error(&mut sock, "400 Bad Request", "empty prompt"); return; }
+            None => match tok.encode(&prompt_text) {
+                Ok(v) if !v.is_empty() => v.into_iter().map(|x| x as i64).collect::<Vec<_>>(),
+                Ok(_) => { crate::serve::write_error(&mut sock, "400 Bad Request", "empty prompt"); return; }
+                Err(e) => { crate::serve::write_error(&mut sock, "400 Bad Request", &e); return; }
+            },
+        };
+        (ids, false)
     } else {
-        let (pt, nt) = chat_prompt_text(&body);
-        ((pt, None), nt)
-    };
-    let prompt_ids = match prompt_ids {
-        Some(v) if !v.is_empty() => v,
-        Some(_) => { crate::serve::write_error(&mut sock, "400 Bad Request", "empty prompt"); return; }
-        None if prompt_text.is_empty() => { crate::serve::write_error(&mut sock, "400 Bad Request", "empty prompt"); return; }
-        None => match tok.encode(&prompt_text) {
-            Ok(v) if !v.is_empty() => v.into_iter().map(|x| x as i64).collect::<Vec<_>>(),
+        match chat_prompt_ids(&tok, &body) {
+            Ok((v, nt)) if !v.is_empty() => (v.into_iter().map(|x| x as i64).collect::<Vec<_>>(), nt),
             Ok(_) => { crate::serve::write_error(&mut sock, "400 Bad Request", "empty prompt"); return; }
             Err(e) => { crate::serve::write_error(&mut sock, "400 Bad Request", &e); return; }
-        },
+        }
     };
     let tool_param_types = if chat { tool_param_types_of(&body) } else { HashMap::new() };
     let ignore_eos = json_bool(body.get("ignore_eos"));
@@ -3318,8 +3448,13 @@ fn prewarm_round_graphs(engine: *mut Persist, spec: SpecCfg, max_batch: usize, m
     let ks: &[usize] = if spec.adaptive {
         if draft_cap() > 7 { &[4usize, 6, 8, 12, 16] } else { &[4usize, 6, 8] }
     } else { &[8] };
+    let batch_ks: &[usize] = &[2usize, 3, 4, 6, 8];
     for Bn in 1..=n_slots {
-        for &k in ks {
+        let max_ks = batch_k_cap(Bn) + 1;
+        let cand: &[usize] = if Bn == 1 { ks } else { batch_ks };
+        for &k in cand {
+            if Bn > 1 && k > max_ks { continue; }
+            if Bn > 1 && max_ks <= 3 && k < max_ks { continue; }
             for regime in 0..2 {
                 if !warm(Bn, k, regime) { return; }
             }
@@ -3354,21 +3489,6 @@ fn serve_batched(
     model_name: &str, max_batch: usize, slot_max_seq: usize, spec: SpecCfg,
 ) {
     let (q_tx, q_rx) = std::sync::mpsc::channel::<BatchReq>();
-    let name_c = model_name.to_string();
-    let tok_accept = Arc::clone(&tok);
-    std::thread::spawn(move || {
-        for conn in listener.incoming() {
-            match conn {
-                Ok(sock) => {
-                    let tx = q_tx.clone();
-                    let nm = name_c.clone();
-                    let tk = Arc::clone(&tok_accept);
-                    std::thread::spawn(move || serve_client_conn(sock, nm, tk, tx));
-                }
-                Err(err) => eprintln!("accept {err}"),
-            }
-        }
-    });
     let mut open: HashMap<String, File> = HashMap::new();
     let mut slots: Vec<Option<SlotState>> = (0..max_batch).map(|_| None).collect();
     let mut pending: std::collections::VecDeque<BatchReq> = std::collections::VecDeque::new();
@@ -3387,6 +3507,34 @@ fn serve_batched(
     }
     let mut embeds: Vec<f32> = Vec::new();
     let mut ples: Vec<f32> = Vec::new();
+    // Warm up prefill cuBLASLt descriptors + HC-wide + QSA dense/sparse scratch before accepting HTTP traffic
+    if std::env::var_os("QWEN4_SKIP_PREFILL_WARM").is_none() {
+        let warm_m = chunk.clamp(256, 8192);
+        let warm_seq = vec![100i64; warm_m * 2];
+        unsafe {
+            qwen4_persist_bind_slot(engine, 0);
+            qwen4_persist_reset(engine);
+            qwen4_set_tap(engine, -1);
+        }
+        let _ = step_chunk(engine, map, &mut open, meta, &warm_seq, 0, warm_m, 0, &mut embeds, &mut ples);
+        let _ = step_chunk(engine, map, &mut open, meta, &warm_seq, warm_m, warm_m, 0, &mut embeds, &mut ples);
+        unsafe { qwen4_persist_reset(engine); }
+    }
+    let name_c = model_name.to_string();
+    let tok_accept = Arc::clone(&tok);
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            match conn {
+                Ok(sock) => {
+                    let tx = q_tx.clone();
+                    let nm = name_c.clone();
+                    let tk = Arc::clone(&tok_accept);
+                    std::thread::spawn(move || serve_client_conn(sock, nm, tk, tx));
+                }
+                Err(err) => eprintln!("accept {err}"),
+            }
+        }
+    });
     let mut active_ids: Vec<i32> = Vec::with_capacity(max_batch);
     let mut pos_arr: Vec<i32> = Vec::with_capacity(max_batch);
     let mut anchor_ids: Vec<i32> = Vec::with_capacity(max_batch);
@@ -3410,14 +3558,19 @@ fn serve_batched(
         // Admit waiting requests into free slots as Prefilling
         for s in 0..max_batch {
             if slots[s].is_some() { continue; }
+            let max_seq_s = if s == 0 { SLOT0_MAX_SEQ } else { slot_max_seq };
             let req = loop {
                 let Some(r) = pending.pop_front() else { break None; };
-                if r.alive.load(Ordering::Relaxed) { break Some(r); }
+                if !r.alive.load(Ordering::Relaxed) { continue; }
+                if s > 0 && r.prompt_ids.len() >= slot_max_seq && r.prompt_ids.len() < SLOT0_MAX_SEQ {
+                    pending.push_front(r);
+                    break None;
+                }
+                break Some(r);
             };
             let Some(mut req) = req else { break; };
             let ids = std::mem::take(&mut req.prompt_ids);
             if ids.is_empty() { let _ = req.tx.send(SlotMsg::Err("empty prompt".into())); continue; }
-            let max_seq_s = if s == 0 { 262144usize } else { slot_max_seq };
             if ids.len() >= max_seq_s {
                 let _ = req.tx.send(SlotMsg::Err(format!("prompt {} >= slot_max_seq {}", ids.len(), max_seq_s)));
                 continue;
@@ -3495,7 +3648,7 @@ fn serve_batched(
             for s in 0..max_batch {
                 if let Some(SlotState::Prefilling(pf)) = &slots[s] {
                     let rem = pf.ids.len().saturating_sub(pf.t);
-                    if best_pf.map_or(true, |(_, br)| rem < br) {
+                    if best_pf.map_or(true, |(_, br)| rem + 1024 < br) {
                         best_pf = Some((s, rem));
                     }
                 }
@@ -3645,8 +3798,8 @@ fn serve_batched(
                             let Some(SlotState::Decoding(st)) = &slots[active_ids[0] as usize] else { unreachable!() };
                             st.ema.p
                         };
-                        adaptive_k_discrete(p)
-                    } else { draft_cap() };
+                        adaptive_k_for_batch(p, b_cnt)
+                    } else { batch_k_cap(b_cnt) };
                     if let Some(fk) = df_force_k_env() {
                         k_draft = fk.saturating_sub(1).min(draft_cap());
                     }
@@ -4109,7 +4262,7 @@ pub fn serve(args: &[String]) {
             "--host" => { host = args[i + 1].clone(); i += 2; }
             "--port" => { port = args[i + 1].parse().unwrap(); i += 2; }
             "--max-batch" => { max_batch = args[i + 1].parse::<usize>().unwrap().clamp(1, 32); i += 2; }
-            "--slot-max-seq" => { slot_max_seq = args[i + 1].parse::<usize>().unwrap().clamp(1024, 262144); i += 2; }
+            "--slot-max-seq" => { slot_max_seq = args[i + 1].parse::<usize>().unwrap().clamp(1024, SLOT0_MAX_SEQ); i += 2; }
             "--served-model-name" => { name = args[i + 1].clone(); i += 2; }
             "--spec" => {
                 spec.kind = match args[i + 1].as_str() {

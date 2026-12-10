@@ -562,6 +562,7 @@ extern "C" float* dfa4_ctx_dev(void);
 extern "C" int dfa4_extend_batch_dev(int total_n, const int* row_slots, const int* row_pos);
 extern "C" int dfa4_draft_batch_prepare(int B, const int* slot_ids, const int* pos_arr, const int* anchor_ids, const float* emb_m);
 extern "C" int dfa4_draft_batch_kernels(int B);
+extern "C" int dfa4_draft_batch_kernels_k(int B, int k_draft);
 extern "C" int qwen4_lm_a4_topk128(const float* x, int* tok_out, int* top_ids_out, float* top_vals_out, int M);
 
 static int g_df_timing = -1;
@@ -3157,7 +3158,7 @@ static int dflash_batch_round_ex(
     auto run_round = [&]() -> int {
         if (df_timing_on) cudaEventRecord(df_ev0, cudaStreamPerThread);
         gather_anchor_embed_k<<<B, 256, 0, cudaStreamPerThread>>>(p->gpu_embed, p->d_anchor_ids, d_anchor);
-        int rc = dfa4_draft_batch_kernels(B);
+        int rc = dfa4_draft_batch_kernels_k(B, k_step - 1);
         if (rc) return rc;
         gather_round_embed_ple_k<<<dim3(B * k_step, 24), 128, 0, cudaStreamPerThread>>>(
             p->gpu_embed, p->d_ple_shards, p->d_ple_mult, p->d_ple_sizes, p->d_ple_offs,

@@ -1227,7 +1227,7 @@ extern "C" int qwen4_tf_moe(int layer, const float *x, const int *ids, const flo
 
 static int tf_qsa_buf(void) {
     if (g_qsa_buf) return 0;
-    size_t tok = 262144;
+    size_t tok = 262208;
     if (cudaMalloc(&g_qbf, (size_t)kMaxM * 16 * 256 * sizeof(__nv_bfloat16)) != cudaSuccess) return 1;
     if (cudaMalloc(&g_ybf, (size_t)kMaxM * 16 * 256 * sizeof(__nv_bfloat16)) != cudaSuccess) return 1;
     if (cudaMalloc(&g_kmaj, tok * 2 * 256 * sizeof(__nv_bfloat16)) != cudaSuccess) return 1;
@@ -1292,7 +1292,7 @@ extern "C" int qwen4_tf_qsa_dense(const float *q, const __nv_bfloat16 *k, const 
     if (rows < 1 || rows > kMaxM) return 1;
     if (tf_qsa_buf()) return 2;
     int cap = pos + rows;
-    if (cap < 1 || cap > 262144) return 3;
+    if (cap < 1 || cap > 262208) return 3;
     tf_f32_bf<<<(rows * 4096 + 255) / 256, 256>>>(q, g_qbf, rows * 4096);
     if (g_kmaj_last_ptr == k && g_kmaj_last_cap == pos) {
         // Buffer is verifiably this layer's rows [0, pos): only transpose the new rows.

@@ -10,7 +10,7 @@
 #include <algorithm>
 #include "a4_qmm.h"
 
-enum { H = 2048, BLOCK = 8, HEADS = 16, KVH = 2, HD = 128, MAXP = 256, DRAFT_MAX = 262144, DRAFT_RING = 4096, DRAFT_RING_MASK = 4095, V = 248320, TOPK = 16, MAX_DF_SLOTS = 32, MAX_DF_B = 32, MAX_DF_M = 256, ATTN_SPLITS = 8 };
+enum { H = 2048, BLOCK = 8, HEADS = 16, KVH = 2, HD = 128, MAXP = 256, DRAFT_MAX = 262208, DRAFT_RING = 4096, DRAFT_RING_MASK = 4095, V = 248320, TOPK = 16, MAX_DF_SLOTS = 32, MAX_DF_B = 32, MAX_DF_M = 256, ATTN_SPLITS = 8 };
 extern "C" int qwen4_dense_fp8(const float *x, const unsigned char *w, const float *scale, float *y, int M, int N, int K);
 
 struct DfMat {
@@ -1693,6 +1693,81 @@ static __global__ void pack_non_anchor_k(const float *h, float *u) {
     u[((size_t)b * (BLOCK - 1) + t) * H + d] = h[((size_t)b * BLOCK + 1 + t) * H + d];
 }
 
+static __global__ void pack_non_anchor_kd_k(const float *h, float *u, int kd) {
+    int i = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (i >= kd * H) return;
+    int b = (int)blockIdx.y;
+    int t = i / H;
+    int d = i - t * H;
+    u[((size_t)b * kd + t) * H + d] = h[((size_t)b * BLOCK + 1 + t) * H + d];
+}
+
+static __global__ void walk_k_batch_dev_kd(const float *hp, const int *ids, const float *vals,
+                                           const __nv_bfloat16 *pred, const __nv_bfloat16 *succ,
+                                           const int *anchor_ids, int *tokens, int kd) {
+    int b = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    const float *hp_b = hp + (size_t)b * kd * 256;
+    const int *ids_b = ids + (size_t)b * kd * TOPK;
+    const float *vals_b = vals + (size_t)b * kd * TOPK;
+    int *tok_b = tokens + b * (BLOCK - 1);
+    __shared__ float sa[256];
+    __shared__ float w_best[8];
+    __shared__ int w_bi[8];
+    __shared__ int s_prev;
+    if (tid == 0) s_prev = -1;
+    __syncthreads();
+    int anchor = anchor_ids[b];
+    for (int step = 0; step < kd; ++step) {
+        int pred_id = (step == 0) ? anchor : ids_b[(step - 1) * TOPK + s_prev];
+        sa[tid] = __bfloat162float(pred[(size_t)pred_id * 256 + tid]) * hp_b[(size_t)step * 256 + tid];
+        __syncthreads();
+        float best = -1e30f;
+        int bi = TOPK;
+        const float4 a0 = reinterpret_cast<const float4*>(sa)[lane * 2 + 0];
+        const float4 a1 = reinterpret_cast<const float4*>(sa)[lane * 2 + 1];
+        for (int c = warp; c < TOPK; c += 8) {
+            int sid = ids_b[step * TOPK + c];
+            uint4 u = reinterpret_cast<const uint4*>(succ + (size_t)sid * 256)[lane];
+            float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+            float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+            float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.z));
+            float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.w));
+            float pdot = fmaf(a0.x, f0.x, fmaf(a0.y, f0.y,
+                         fmaf(a0.z, f1.x, fmaf(a0.w, f1.y,
+                         fmaf(a1.x, f2.x, fmaf(a1.y, f2.y,
+                         fmaf(a1.z, f3.x, a1.w * f3.y)))))));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) pdot += __shfl_xor_sync(0xffffffffu, pdot, off);
+            float s = vals_b[step * TOPK + c] + pdot;
+            if (s > best || (s == best && c < bi)) {
+                best = s;
+                bi = c;
+            }
+        }
+        if (lane == 0) {
+            w_best[warp] = best;
+            w_bi[warp] = bi;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float gb = -1e30f;
+            int gbi = 0;
+            for (int w = 0; w < 8; ++w) {
+                if (w_best[w] > gb || (w_best[w] == gb && w_bi[w] < gbi)) {
+                    gb = w_best[w];
+                    gbi = w_bi[w];
+                }
+            }
+            s_prev = gbi;
+            tok_b[step] = ids_b[step * TOPK + gbi];
+        }
+        __syncthreads();
+    }
+}
+
 static __global__ void walk_k_batch_dev(const float *hp, const int *ids, const float *vals,
                                         const __nv_bfloat16 *pred, const __nv_bfloat16 *succ,
                                         const int *anchor_ids, int *tokens) {
@@ -2422,6 +2497,49 @@ extern "C" int dfa4_draft_batch_prepare(int B, const int *slot_ids, const int *p
         g_mask_uploaded = true;
     }
     return 0;
+}
+
+static int draft_tail_batch_kd(int B, int kd) {
+    if (kd >= BLOCK - 1) return draft_tail_batch(B);
+    if (kd < 1) kd = 1;
+    int M_act = B * kd;
+    int M_head = (M_act < 8) ? 8 : M_act;
+    pack_non_anchor_kd_k<<<dim3((kd * H + 255) / 256, B), 256, 0, cudaStreamPerThread>>>(d_h, d_u, kd);
+    if (M_head > M_act) {
+        CK(cudaMemsetAsync(d_u + (size_t)M_act * H, 0, (size_t)(M_head - M_act) * H * sizeof(float), cudaStreamPerThread));
+    }
+    for (int off = 0; off < M_act; off += 64) {
+        int sub_act = (M_act - off > 64) ? 64 : (M_act - off);
+        int sub_head = (off == 0 && M_head > sub_act) ? M_head : sub_act;
+        const float *up = d_u + (size_t)off * g_mat[6].cols;
+        int *ip = d_ids + (size_t)off * TOPK;
+        float *vp = d_vals + (size_t)off * TOPK;
+        int rc;
+        if (g_span) {
+            int n_segs = df_span_segs();
+            int span0_cols = n_segs * 12288;
+            rc = a4_qmm_bf(up, g_mat[6].a4, g_mat[6].a4s, g_mat[6].a4b, a4_ybf(), sub_head, g_mat[6].cols, g_mat[6].npad, 0, span0_cols);
+            if (rc) { std::fprintf(stderr, "a4 head span0 B=%d kd=%d %d\n", B, kd, rc); return 1; }
+            rc = a4_qmm_bf(up, g_mat[6].a4, g_mat[6].a4s, g_mat[6].a4b, a4_ytmp(), sub_head, g_mat[6].cols, g_mat[6].npad, 248000, 320);
+            if (rc) { std::fprintf(stderr, "a4 head span1 B=%d kd=%d %d\n", B, kd, rc); return 1; }
+            topk_bf_span_part_k<<<dim3(sub_act, n_segs + 1), 128, 0, cudaStreamPerThread>>>(
+                (const __nv_bfloat16 *)a4_ybf(), (const __nv_bfloat16 *)a4_ytmp(), d_topk_p_ids, d_topk_p_vals, n_segs);
+            topk_merge_parts_k<<<sub_act, 128, 0, cudaStreamPerThread>>>(d_topk_p_ids, d_topk_p_vals, ip, vp, n_segs + 1);
+        } else {
+            rc = a4_qmm_bf(up, g_mat[6].a4, g_mat[6].a4s, g_mat[6].a4b, a4_ybf(), sub_head, g_mat[6].cols, g_mat[6].npad, 0, V);
+            if (rc) { std::fprintf(stderr, "a4 head full B=%d kd=%d %d\n", B, kd, rc); return 1; }
+            launch_topk_bf((const __nv_bfloat16 *)a4_ybf(), sub_act, V, ip, vp);
+        }
+    }
+    if (gemv(d_u, 3, d_hp, M_act, false)) return 1;
+    walk_k_batch_dev_kd<<<B, 256, 0, cudaStreamPerThread>>>(d_hp, d_ids, d_vals, g_mat[4].bf, g_mat[5].bf, d_b_anchor_id, d_tok, kd);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int dfa4_draft_batch_kernels_k(int B, int k_draft) {
+    if (B < 1 || B > MAX_DF_B) return 2;
+    if (draft_body_batch(B)) return 1;
+    return draft_tail_batch_kd(B, k_draft);
 }
 
 extern "C" int dfa4_draft_batch_kernels(int B) {
