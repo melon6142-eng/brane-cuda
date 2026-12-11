@@ -3901,27 +3901,40 @@ fn serve_batched(
                             prev2_pairs.push(p2[1] as i32);
                         }
                         want_mode = if !any_sample { 0 } else if all_topk128 { 2 } else { 1 };
-                        if b_cnt == 1 && brane_hybrid_spec_on() {
-                            let s0 = active_ids[0] as usize;
-                            if let Some(SlotState::Decoding(st0)) = slots[s0].as_mut() {
-                                if st0.ngram_cooldown == 0 {
-                                    let allow_k15 = st0.seq.len() + 16 < st0.max_seq;
-                                    st0.seq.push(st0.next_tok);
-                                    let ng_opt = brane_ngram_propose_adaptive(&st0.seq, k_draft, allow_k15);
-                                    st0.seq.pop();
-                                    if let Some(ng) = ng_opt {
-                                        k_draft = ng.len();
-                                        n_draft = k_draft;
-                                        k_step = k_draft + 1;
-                                        m_tot = k_step;
-                                        drafts_flat.clear();
-                                        drafts_flat.extend_from_slice(&ng);
-                                        tok_out.resize(m_tot, 0i32);
-                                        used_ngram = true;
+                        if b_cnt >= 1 && brane_hybrid_spec_on() {
+                            let batch_allow_k15 = b_cnt == 1 || (5..=8).contains(&b_cnt);
+                            let mut ng_props: Vec<Option<Vec<i32>>> = Vec::with_capacity(b_cnt);
+                            let mut all_hit = true;
+                            for &sid in &active_ids {
+                                let si = sid as usize;
+                                let mut prop = None;
+                                if let Some(SlotState::Decoding(sti)) = slots[si].as_mut() {
+                                    if sti.ngram_cooldown == 0 {
+                                        let allow_k15 = batch_allow_k15 && sti.seq.len() + 16 < sti.max_seq;
+                                        sti.seq.push(sti.next_tok);
+                                        prop = brane_ngram_propose_adaptive(&sti.seq, k_draft, allow_k15);
+                                        sti.seq.pop();
+                                    } else {
+                                        sti.ngram_cooldown -= 1;
                                     }
-                                } else {
-                                    st0.ngram_cooldown -= 1;
                                 }
+                                if prop.is_none() {
+                                    all_hit = false;
+                                }
+                                ng_props.push(prop);
+                            }
+                            if all_hit {
+                                let ng_k = ng_props.iter().map(|o| o.as_ref().unwrap().len()).min().unwrap();
+                                k_draft = ng_k;
+                                n_draft = ng_k;
+                                k_step = ng_k + 1;
+                                m_tot = b_cnt * k_step;
+                                drafts_flat.clear();
+                                for prop in &ng_props {
+                                    drafts_flat.extend_from_slice(&prop.as_ref().unwrap()[..ng_k]);
+                                }
+                                tok_out.resize(m_tot, 0i32);
+                                used_ngram = true;
                             }
                         }
                         let rrc = if used_ngram {
